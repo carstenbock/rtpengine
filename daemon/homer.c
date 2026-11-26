@@ -93,8 +93,16 @@ static int __established(struct homer_sender *hs) {
 	int ret;
 	GString *gs;
 
-	// test connection with a dummy read
+	// Check for peer shutdown before writing another HEP frame.
 	ret = read(hs->socket.fd, buf, sizeof(buf));
+	if (ret == 0 && hs->protocol == SOCK_STREAM) {
+		// A TCP read of zero bytes means that the peer has closed the
+		// connection. Never reuse this socket for the next HEP frame.
+		ilog(LOG_NOTICE, "Homer TCP connection at %s closed by peer",
+				endpoint_print_buf(&hs->endpoint));
+		__reset(hs);
+		return -1;
+	}
 	if (ret < 0) {
 		if (errno != EWOULDBLOCK && errno != EAGAIN) {
 			ilog(LOG_ERR, "Connection error from Homer at %s: %s",
@@ -212,7 +220,7 @@ int homer_send(GString *s, const str *id, const endpoint_t *src,
 	if (!s->len) // empty write, shouldn't happen
 		goto out;
 
-	ilog(LOG_DEBUG, "JSON to send to Homer: '"STR_FORMAT"'", G_STR_FMT(s));
+	ilog(LOG_DEBUG, "JSON to send to Homer: '" STR_FORMAT "'", G_STR_FMT(s));
 
 	if (send_hepv3(s, id, main_homer_sender->capture_id, src, dst, tv, hep_capture_proto))
 		goto out;
@@ -223,7 +231,8 @@ int homer_send(GString *s, const str *id, const endpoint_t *src,
 		s = NULL;
 	}
 	else
-		ilog(LOG_ERR, "Send queue length limit (%i) reached, dropping Homer message", SEND_QUEUE_LIMIT);
+		ilog(LOG_ERR | LOG_FLAG_LIMIT,
+				"Send queue length limit (%i) reached, dropping Homer message", SEND_QUEUE_LIMIT);
 	main_homer_sender->state(main_homer_sender);
 	mutex_unlock(&main_homer_sender->lock);
 

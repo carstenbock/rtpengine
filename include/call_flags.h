@@ -44,6 +44,7 @@ TYPED_GQUEUE(tags, struct ng_tag)
 	X(codec_accept) \
 	X(codec_consume) \
 	X(sdes_order)		/* the order, in which crypto suites are being added to the SDP */ \
+	X(sdes_keys)		/* "SUITE:base64" master key and salt to use for our side, per suite */ \
 	X(sdes_offerer_pref)	/* preferred crypto suites to be selected for the offerer */
 
 #define RTPE_NG_FLAGS_SDP_ATTR_Q_PARAMS \
@@ -160,6 +161,8 @@ struct sdp_ng_flags {
 	enum block_dtmf_mode block_dtmf_mode;
 	int delay_buffer;
 	GArray *frequencies;
+	GArray *local_ports;		/* local RTP port per media section, towards the recipient */
+	GArray *from_local_ports;	/* local RTP port per media section, towards the sender */
 	int volume;
 	char digit;
 	str trigger;
@@ -235,6 +238,7 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 		     rtcp_mirror:1,
 		     mix:1,
 		     trickle_ice:1,
+		     ice2:1,
 	             no_rtcp_attr:1,
 	             no_tls_id:1,
 	             full_rtcp_attr:1,
@@ -244,7 +248,6 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 	             strict_source:1,
 	             media_handover:1,
 	             dtls_passive:1,
-	             dtls_reverse_passive:1,
 	             osrtp_accept_legacy:1,
 	             osrtp_accept_rfc:1,
 	             osrtp_offer:1,
@@ -276,6 +279,7 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 		     detect_dtmf:1,
 		     block_dtmf:1,
 		     block_egress:1,
+		     stop_on_ingress:1,
 	             t38_decode:1,
 	             t38_force:1,
 	             t38_stop:1,
@@ -287,6 +291,8 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 	             t38_no_iaf:1,
 	             t38_fec:1,
 	             supports_load_limit:1,
+	             supports_rollback:1,
+	             track_state:1,
 	             dtls_off:1,
 	             sdes_off:1,
 	             sdes_unencrypted_srtp:1,
@@ -313,6 +319,7 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 		     bidirectional:1,
 		     unsubscribe:1,
 		     fatal:1,
+		     fast:1,
 		     new_branch:1,
 		     provisional:1,
 		     /* to_tag is used especially by delete handling */
@@ -322,7 +329,11 @@ RTPE_NG_FLAGS_STR_CASE_HT_PARAMS
 		     moh_sendrecv:1,
 		     moh_reflect:1,
 		     /* prevents double MoH holds */
-		     moh_double_hold:1;
+		     moh_double_hold:1,
+		     /* process RTP header extensions even if none were negotiated */
+		     force_strip_extmap:1,
+		     /* pick a fixed egress SSRC per media and report it */
+		     fixed_egress_ssrc:1;
 };
 
 

@@ -278,7 +278,7 @@ static void update_call_field(call_t *call, str *dst_field, const str *src_field
 		return;
 
 	if (src_field && src_field->len && str_cmp_str(src_field, dst_field))
-		*dst_field = call_str_cpy(src_field);
+		memory_arena_str_cpy_free(dst_field, src_field);
 
 	if (call->recording && dst_field->len) {
 		va_list ap;
@@ -333,11 +333,9 @@ static void update_flags_proc(call_t *call, bool streams) {
 	update_metadata_call(call, NULL);
 	if (!streams)
 		return;
-	for (__auto_type l = call->streams.head; l; l = l->next) {
-		struct packet_stream *ps = l->data;
+	IQUEUE_FOREACH(&call->streams, ps)
 		append_meta_chunk_null(call->recording, "STREAM %u FORWARDING %u",
 				ps->unique_id, ML_ISSET(ps->media->monologue, REC_FORWARDING) ? 1 : 0);
-	}
 }
 static void recording_update_flags(call_t *call, bool streams) {
 	_rm(update_flags, call, streams);
@@ -345,11 +343,16 @@ static void recording_update_flags(call_t *call, bool streams) {
 
 static void rec_setup_monologue(struct call_monologue *ml) {
 	recording_setup_monologue(ml);
-	if (ml->rec_player) {
-		bool ret = media_player_start(ml->rec_player);
+	__auto_type audio = ml->audio;
+	if (!audio)
+		return;
+#ifdef WITH_TRANSCODING
+	if (audio->players[MP_REC]) {
+		bool ret = media_player_start(audio->players[MP_REC]);
 		if (!ret)
 			ilog(LOG_WARN, "Failed to start media player for recording announcement");
 	}
+#endif
 }
 
 // lock must be held
@@ -373,8 +376,8 @@ void recording_start_daemon(call_t *call) {
 		char rand_str[rand_bytes * 2 + 1];
 		rand_hex_str(rand_str, rand_bytes);
 		g_autoptr(char) meta_prefix = g_strdup_printf("%s-%s", escaped_callid, rand_str);
-		call->recording_meta_prefix = call_str_cpy(STR_PTR(meta_prefix));
-		call->recording_random_tag = call_str_cpy(&STR_CONST(rand_str));
+		call->recording_meta_prefix = memory_arena_str_cpy_lw(STR_PTR(meta_prefix));
+		call->recording_random_tag = memory_arena_str_cpy_lw(&STR_CONST(rand_str));
 	}
 
 	_rm(init_struct, call);
@@ -388,16 +391,11 @@ void recording_start_daemon(call_t *call) {
 	// through all related objects and initialize the recording stuff. if this
 	// function is called right at the start of the call, all of the following
 	// is essentially a no-op
-	for (__auto_type l = call->monologues.head; l; l = l->next) {
-		struct call_monologue *ml = l->data;
+	IQUEUE_FOREACH(&call->monologues, ml)
 		rec_setup_monologue(ml);
-	}
-	for (__auto_type l = call->medias.head; l; l = l->next) {
-		struct call_media *m = l->data;
+	IQUEUE_FOREACH(&call->medias, m)
 		recording_setup_media(m);
-	}
-	for (__auto_type l = call->streams.head; l; l = l->next) {
-		struct packet_stream *ps = l->data;
+	IQUEUE_FOREACH(&call->streams, ps) {
 		recording_setup_stream(ps);
 		__unkernelize(ps, "recording start");
 		__reset_sink_handlers(ps);
@@ -436,8 +434,7 @@ void recording_stop_daemon(call_t *call) {
 		return;
 	}
 
-	for (__auto_type l = call->monologues.head; l; l = l->next) {
-		struct call_monologue *ml = l->data;
+	IQUEUE_FOREACH(&call->monologues, ml) {
 		if (ML_ISSET(ml, REC_FORWARDING)) {
 			recording_update_flags(call, true);
 			return;
@@ -612,7 +609,7 @@ static void rec_pcap_meta_finish_file(call_t *call) {
 	char timebuffer[20];
 	struct tm timeinfo;
 	int64_t terminate;
-	terminate = (((struct call_monologue *)call->monologues.head->data)->terminated);
+	terminate = call->monologues.head->terminated;
 	fprintf(recording->pcap.meta_fp, "\nTimestamp terminated ms(first monologue): %.3lf", terminate / 1000.);
 	if (localtime_r(&start, &timeinfo) == NULL) {
 		ilog(LOG_ERROR, "Cannot get start local time, while cleaning up recording meta file: %s", strerror(errno));
@@ -686,6 +683,8 @@ static void rec_pcap_meta_discard_file(call_t *call) {
 
 	unlink(recording->pcap.recording_path);
 	unlink(recording->pcap.meta_filepath);
+
+	mutex_destroy(&recording->pcap.recording_lock);
 	g_clear_pointer(&recording->pcap.meta_filepath, free);
 }
 
@@ -699,9 +698,11 @@ static char *recording_open_pcap_file(struct recording *recording, char *path) {
 
 	recording->pcap.recording_pd = pcap_open_dead(rec_pcap_format->linktype, 65535);
 	recording->pcap.recording_pdumper = pcap_dump_open(recording->pcap.recording_pd, path);
+
 	if (recording->pcap.recording_pdumper == NULL) {
 		pcap_close(recording->pcap.recording_pd);
 		recording->pcap.recording_pd = NULL;
+		recording->pcap.recording_path = NULL;
 		ilog(LOG_INFO, "Failed to write recording file: %s", path);
 	} else {
 		ilog(LOG_INFO, "Writing recording file: %s", path);
@@ -752,7 +753,7 @@ static void rec_pcap_recording_finish_file(struct recording *recording) {
 // "out" must be at least inp->len + MAX_PACKET_HEADER_LEN bytes
 static unsigned int fake_ip_header(unsigned char *out, struct media_packet *mp, const str *inp) {
 	endpoint_t *src_endpoint, *dst_endpoint;
-        if (!rtpe_config.rec_egress) {
+        if (!mp->recording_egress) {
                 src_endpoint = &mp->fsin;
                 dst_endpoint = &mp->sfd->socket.local;
         }
@@ -831,6 +832,8 @@ static void response_pcap(struct recording *recording, const ng_parser_t *parser
 		return;
 	if (!recording->pcap.recording_path)
 		return;
+	if (!recording->pcap.recording_pdumper)
+		return;
 
 	parser_arg recordings = parser->dict_add_list(output, "recordings");
 	parser->list_add_string(recordings, recording->pcap.recording_path);
@@ -857,12 +860,22 @@ void recording_finish(call_t *call, bool discard) {
 
 	// clear the meta prefix to ensure that pcaps for subsequent
 	// start recordings dont overwrite previous ones
+	memory_arena_free_lw(call->recording_meta_prefix.s);
 	call->recording_meta_prefix = STR_NULL;
+	memory_arena_free_lw(call->recording_random_tag.s);
+	call->recording_random_tag = STR_NULL;
+
 	// also clear per-recording path overrides so they are not
 	// inadvertently reused if the next start recording omits them
+	memory_arena_free_lw(call->recording_file.s);
 	call->recording_file = STR_NULL;
+	memory_arena_free_lw(call->recording_path.s);
 	call->recording_path = STR_NULL;
+	memory_arena_free_lw(call->recording_pattern.s);
 	call->recording_pattern = STR_NULL;
+
+	memory_arena_free_lw(call->metadata.s);
+	call->metadata = STR_NULL;
 }
 
 
@@ -890,10 +903,16 @@ static int vappend_meta_chunk_iov(struct recording *recording, struct iovec *in_
 	if (fd == -1)
 		return -1;
 
-	char label[128];
-	int lablen = vsnprintf(label, sizeof(label), label_fmt, ap);
-	char infix[128];
-	int inflen = snprintf(infix, sizeof(infix), "\n%u:\n", str_len);
+	g_autoptr(char)label = g_strdup_vprintf(label_fmt, ap);
+	g_autoptr(char)infix = g_strdup_printf("\n%u:\n", str_len);
+
+	if (!label || !infix) {
+		close(fd);
+		return -1;
+	}
+
+	size_t lablen = strlen(label);
+	size_t inflen = strlen(infix);
 
 	// use writev for an atomic write
 	struct iovec iov[iovcnt + 3];
@@ -905,8 +924,16 @@ static int vappend_meta_chunk_iov(struct recording *recording, struct iovec *in_
 	iov[iovcnt + 2].iov_base = "\n\n";
 	iov[iovcnt + 2].iov_len = 2;
 
-	if (writev(fd, iov, iovcnt + 3) != (str_len + lablen + inflen + 2))
-		ilog(LOG_WARN, "writev return value incorrect");
+	ssize_t ret = writev(fd, iov, iovcnt + 3);
+	ssize_t expected = str_len + lablen + inflen + 2;
+
+	if (ret != expected) {
+		if (ret < 0)
+			ilog(LOG_WARN, "Failed to write recording metadata chunk: '%s'", strerror(errno));
+		else
+			ilog(LOG_WARN, "Incomplete recording metadata chunk write: '%zd' of '%zd' bytes",
+					ret, expected);
+	}
 
 	close(fd); // this triggers the inotify
 
@@ -986,17 +1013,19 @@ static void sdp_after_proc(struct recording *recording, const str *sdp, struct c
 
 static void finish_proc(call_t *call, bool discard) {
 	struct recording *recording = call->recording;
-	if (!kernel.is_open)
-		return;
-	if (recording->proc.call_idx != UNINIT_IDX) {
-		kernel_del_call(recording->proc.call_idx);
-		recording->proc.call_idx = UNINIT_IDX;
-	}
-	for (__auto_type l = call->streams.head; l; l = l->next) {
-		struct packet_stream *ps = l->data;
-		ps->recording.proc.stream_idx = UNINIT_IDX;
-	}
 
+	if (kernel.is_open && recording->proc.call_idx != UNINIT_IDX)
+		kernel_del_call(recording->proc.call_idx);
+
+	recording->proc.call_idx = UNINIT_IDX;
+
+	IQUEUE_FOREACH(&call->streams, ps)
+		ps->recording.proc.stream_idx = UNINIT_IDX;
+
+	if (!recording->proc.meta_filepath)
+		return;
+
+	/* rename / unlink / free */
 	const char *unlink_fn = recording->proc.meta_filepath;
 	g_autoptr(char) discard_fn = NULL;
 	if (discard) {
@@ -1027,14 +1056,14 @@ static void setup_stream_proc(struct packet_stream *stream) {
 	struct call_monologue *ml = media->monologue;
 	call_t *call = stream->call;
 	struct recording *recording = call->recording;
-	char buf[128];
-	int len;
 	unsigned int media_rec_slot;
 	unsigned int media_rec_slots;
 
 	if (!recording)
 		return;
 	if (!kernel.is_open)
+		return;
+	if (recording->proc.call_idx == UNINIT_IDX)
 		return;
 	if (stream->recording.proc.stream_idx != UNINIT_IDX)
 		return;
@@ -1043,37 +1072,44 @@ static void setup_stream_proc(struct packet_stream *stream) {
 
 	ilog(LOG_INFO, "media_rec_slot=%u, media_rec_slots=%u, stream=%u", media->media_rec_slot, call->media_rec_slots, stream->unique_id);
 
-	// If no slots have been specified or someone has tried to use slott 0 then we set the variables up so that the mix
-	// channels will be used in sequence as each SSRC is seen. (see mix.c for the algorithm)
-	if(call->media_rec_slots < 1 || media->media_rec_slot < 1) {
+	/* If no slots have been specified or someone has tried to use slott 0 then we set the variables up so that the mix
+	 * channels will be used in sequence as each SSRC is seen. (see mix.c for the algorithm) */
+	if (call->media_rec_slots < 1) {
 		media_rec_slot = 1;
 		media_rec_slots = 1;
 	} else {
-		media_rec_slot = media->media_rec_slot;
+		media_rec_slot = media->media_rec_slot < 1 ? 1 : media->media_rec_slot;
 		media_rec_slots = call->media_rec_slots;
 	}
 
-	if(media_rec_slot > media_rec_slots) {
-		ilog(LOG_ERR, "slot %i is greater than the total number of slots available %i, setting to slot %i", media->media_rec_slot, call->media_rec_slots, media_rec_slots);
+	if (media_rec_slot > media_rec_slots) {
+		ilog(LOG_ERR, "slot %i is greater than the total number of slots available %i, setting to slot %i",
+				media->media_rec_slot, call->media_rec_slots, media_rec_slots);
 		media_rec_slot = media_rec_slots;
 	}
 
-	len = snprintf(buf, sizeof(buf), "TAG %u MEDIA %u COMPONENT %u FLAGS %" PRIu64 " MEDIA-SDP-ID %i MEDIA-REC-SLOT %i MEDIA-REC-SLOTS %i",
-				   ml->unique_id, media->unique_id, stream->component,
-				   atomic64_get_na(&stream->ps_flags), media->media_sdp_id, media_rec_slot, media_rec_slots);
-	append_meta_chunk(recording, buf, len, "STREAM %u details", stream->unique_id);
+	/* id */
+	g_autoptr(char)buf_id = g_strdup_printf("TAG %u MEDIA %u COMPONENT %u FLAGS %" PRIu64 " MEDIA-SDP-ID %i MEDIA-REC-SLOT %i MEDIA-REC-SLOTS %i",
+						ml->unique_id, media->unique_id, stream->component,
+						atomic64_get_na(&stream->ps_flags), media->media_sdp_id, media_rec_slot, media_rec_slots);
+	append_meta_chunk_s(recording, buf_id, "STREAM %u details", stream->unique_id);
 
-	len = snprintf(buf, sizeof(buf), "tag-%u-media-%u-component-%u-%s-id-%u",
-			ml->unique_id, media->index, stream->component,
-			(PS_ISSET(stream, RTCP) && !PS_ISSET(stream, RTP)) ? "RTCP" : "RTP",
-			stream->unique_id);
-	stream->recording.proc.stream_idx = kernel_add_intercept_stream(recording->proc.call_idx, buf);
+	/* the rest of things */
+	g_autoptr(char)buf_other = g_strdup_printf("tag-%u-media-%u-component-%u-%s-id-%u",
+						ml->unique_id, media->index, stream->component,
+						(PS_ISSET(stream, RTCP) && !PS_ISSET(stream, RTP)) ? "RTCP" : "RTP",
+						stream->unique_id);
+
+	/* add stream to kernel iface */
+	stream->recording.proc.stream_idx = kernel_add_intercept_stream(recording->proc.call_idx, buf_other);
 	if (stream->recording.proc.stream_idx == UNINIT_IDX) {
 		ilog(LOG_ERR, "Failed to add stream to kernel recording interface: %s", strerror(errno));
 		return;
 	}
+
 	ilog(LOG_DEBUG, "kernel stream idx is %u", stream->recording.proc.stream_idx);
-	append_meta_chunk(recording, buf, len, "STREAM %u interface", stream->unique_id);
+
+	append_meta_chunk_s(recording, buf_other, "STREAM %u interface", stream->unique_id);
 }
 
 static void setup_monologue_proc(struct call_monologue *ml) {
@@ -1104,20 +1140,22 @@ static void setup_media_proc(struct call_media *media) {
 
 	rtp_payload_type *pt;
 	while (t_hash_table_iter_next(&iter, NULL, &pt)) {
-		append_meta_chunk(recording, pt->encoding_with_params.s, pt->encoding_with_params.len,
+		append_meta_chunk_str(recording, &pt->encoding_with_params,
 				"MEDIA %u PAYLOAD TYPE %u", media->unique_id, pt->payload_type);
-		append_meta_chunk(recording, pt->format_parameters.s, pt->format_parameters.len,
+		append_meta_chunk_str(recording, &pt->format_parameters,
 				"MEDIA %u FMTP %u", media->unique_id, pt->payload_type);
 	}
 }
-
 
 
 static void dump_packet_proc(struct media_packet *mp, const str *s) {
 	struct packet_stream *stream = mp->stream;
 	if (stream->recording.proc.stream_idx == UNINIT_IDX)
 		return;
-	if (!CALL_ISSET(mp->call, RECORDING_ON))
+	if (!CALL_ISSET(mp->call, RECORDING_ON)
+			&& !CALL_ISSET(mp->call, REC_FORWARDING)
+			&& !(stream->media->monologue
+				&& ML_ISSET(stream->media->monologue, REC_FORWARDING)))
 		return;
 
 	struct rtpengine_command_packet *cmd;

@@ -40,6 +40,10 @@ struct ssrc_stats_block {
 	uint64_t mos; // nominal range of 10 - 50 for MOS values 1.0 to 5.0
 };
 
+TYPED_GQUEUE(stats_block, struct ssrc_stats_block)
+TYPED_GQUEUE(sender_report, struct ssrc_sender_report_item)
+TYPED_GQUEUE(rr_time, struct ssrc_rr_time_item)
+
 struct ssrc_entry_call {
 	struct ssrc_entry h; // must be first
 
@@ -68,13 +72,14 @@ struct ssrc_entry_call {
 
 	int64_t next_rtcp; // for self-generated RTCP reports
 
-	GQueue sender_reports; // as received via RTCP
-	GQueue rr_time_reports; // as received via RTCP
-	GQueue stats_blocks; // calculated
+	sender_report_q sender_reports; // as received via RTCP
+	rr_time_q rr_time_reports; // as received via RTCP
+	stats_block_q stats_blocks; // calculated
+	stats_block_list *decimator;
 	struct ssrc_stats_block *lowest_mos,
 				*highest_mos,
 				average_mos; // contains a running tally of all stats blocks
-	uint16_t no_mos_count; // how many time we where not able to compute MOS due to missing RTT
+	unsigned int mos_samples; // for average_mos math
 	unsigned int last_rtt; // last calculated raw rtt without rtt from opposide side
 	unsigned int last_rtt_xr; // last rtt for both legs retrieved from RTCP-XR BT-7
 
@@ -93,6 +98,11 @@ struct ssrc_entry_call {
 	uint32_t jitter, transit;
 	// output only
 	uint16_t seq_diff;
+
+	/* for a fixed egress SSRC: the last ingress SSRC seen, so a change of
+	 * source can be spotted and the sequence numbering carried across it */
+	uint32_t fixed_in_ssrc;
+	bool fixed_in_ssrc_set;
 };
 
 struct ssrc_time_item {
@@ -185,6 +195,9 @@ void ssrc_hash_call_init(struct ssrc_hash *);
 INLINE struct ssrc_entry_call *call_get_first_ssrc(struct ssrc_hash *ht) {
 	return ht->nq.head ? ht->nq.head->data : NULL;
 }
+
+uint32_t ssrc_packets_lost(struct ssrc_entry_call *se);
+uint32_t ssrc_jitter(struct ssrc_entry_call *se);
 
 void ssrc_sender_report(struct call_media *, const struct ssrc_sender_report *, int64_t);
 void ssrc_receiver_report(struct call_media *, stream_fd *, const struct ssrc_receiver_report *, int64_t);

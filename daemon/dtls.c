@@ -63,7 +63,7 @@ struct dtls_connection *dtls_ptr(stream_fd *sfd) {
 	if (!sfd)
 		return NULL;
 	struct packet_stream *ps = sfd->stream;
-	if (PS_ISSET(ps, ICE)) // ignore which sfd we were given
+	if (MEDIA_ISSET(ps->media, ICE)) // ignore which sfd we were given
 		return &ps->ice_dtls;
 	return &sfd->dtls;
 }
@@ -302,9 +302,9 @@ static int cert_init(void) {
 	if (!BN_to_ASN1_INTEGER(serial_number, asn1_serial_number))
 		goto err;
 
-	/* version 1 */
+	/* version 3 */
 
-	if (!X509_set_version(x509, 0L))
+	if (!X509_set_version(x509, 2L))
 		goto err;
 
 	/* common name */
@@ -590,7 +590,7 @@ static int try_connect(struct dtls_connection *d) {
 				ilogs(crypto, LOG_INFO, "DTLS data received after handshake, code: %i", code);
 			} else {
 				ilogs(crypto, LOG_DEBUG, "DTLS handshake successful");
-				d->connected = 1;
+				d->connected = true;
 				ret = 1;
 			}
 			break;
@@ -646,6 +646,8 @@ static long dtls_bio_callback(BIO *bio, int oper, const char *argp, size_t len, 
 	struct stream_fd *sfd = d->sfd;
 	if (!sfd)
 		return ret;
+	if (!sfd->socket.family)
+		return ret;
 
 	__DBG("dtls packet output: len %zu %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
 		len,
@@ -686,20 +688,50 @@ static long dtls_bio_callback_wrap(BIO *bio, int oper, const char *argp, int arg
 }
 #endif
 
-int dtls_connection_init(struct dtls_connection *d, struct packet_stream *ps, int active,
+
+// leaves TLS ID intact
+static void dtls_connection_reset(struct dtls_connection *c) {
+	if (c->ssl_ctx || c->ssl)
+		ilogs(crypto, LOG_DEBUG, "Resetting DTLS connection context");
+
+	if (c->ssl_ctx)
+		SSL_CTX_free(c->ssl_ctx);
+	if (c->ssl)
+		SSL_free(c->ssl);
+	if (!c->init) {
+		if (c->r_bio)
+			BIO_free(c->r_bio);
+		if (c->w_bio)
+			BIO_free(c->w_bio);
+	}
+	obj_release(c->sfd);
+
+	c->ssl_ctx = NULL;
+	c->ssl = NULL;
+	c->r_bio = NULL;
+	c->w_bio = NULL;
+	c->ps = NULL;
+	ZERO(c->fsin);
+	c->init = c->active = c->connected = false;
+}
+
+
+bool dtls_connection_init(struct dtls_connection *d, struct packet_stream *ps, bool active,
 		struct dtls_cert *cert)
 {
 	if (!cert) {
 		ilogs(crypto, LOG_ERR, "Cannot establish DTLS: no certificate available");
-		return -1;
+		return false;
 	}
 
 	unsigned long err;
+	bool ret = false;
 
 	if (d->init) {
 		if ((d->active && active) || (!d->active && !active))
-			goto done;
-		dtls_connection_cleanup(d);
+			return false;
+		dtls_connection_reset(d);
+		ret = true;
 	}
 
 	d->ps = ps;
@@ -752,7 +784,7 @@ int dtls_connection_init(struct dtls_connection *d, struct packet_stream *ps, in
 
 	SSL_set_app_data(d->ssl, d);
 	SSL_set_bio(d->ssl, d->r_bio, d->w_bio);
-	d->init = 1;
+	d->init = true;
 	SSL_set_mode(d->ssl, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
 
@@ -777,12 +809,12 @@ int dtls_connection_init(struct dtls_connection *d, struct packet_stream *ps, in
 #endif
 #endif
 
-	d->active = active ? 1 : 0;
+	d->active = active;
 
-	random_string(d->tls_id, sizeof(d->tls_id));
+	while (memcmp(d->tls_id, (unsigned char [sizeof(d->tls_id)]) {0}, sizeof(d->tls_id)) == 0)
+		random_string(d->tls_id, sizeof(d->tls_id));
 
-done:
-	return 0;
+	return ret;
 
 error:
 	err = ERR_peek_last_error();
@@ -798,7 +830,7 @@ error:
 		SSL_CTX_free(d->ssl_ctx);
 	ZERO(*d);
 	ilogs(crypto, LOG_ERROR, "Failed to init DTLS connection: %s", ERR_reason_error_string(err));
-	return -1;
+	return false;
 }
 
 static int dtls_setup_crypto(struct packet_stream *ps, struct dtls_connection *d) {
@@ -1005,22 +1037,11 @@ void dtls_shutdown(struct packet_stream *ps) {
 		ilogs(crypto, LOG_DEBUG, "Reuse SRTP crypto key");
 }
 
-void dtls_connection_cleanup(struct dtls_connection *c) {
-	if (c->ssl_ctx || c->ssl)
-		ilogs(crypto, LOG_DEBUG, "Resetting DTLS connection context");
 
-	if (c->ssl_ctx)
-		SSL_CTX_free(c->ssl_ctx);
-	if (c->ssl)
-		SSL_free(c->ssl);
-	if (!c->init) {
-		if (c->r_bio)
-			BIO_free(c->r_bio);
-		if (c->w_bio)
-			BIO_free(c->w_bio);
-	}
-	obj_release(c->sfd);
-	ZERO(*c);
+// full reset including TLS ID
+void dtls_connection_cleanup(struct dtls_connection *c) {
+	dtls_connection_reset(c);
+	ZERO(c->tls_id);
 }
 
 

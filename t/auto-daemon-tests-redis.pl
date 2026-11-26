@@ -5,9 +5,9 @@ use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
 use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::FakeRedis;
 use Test::More;
 use Test2::Tools::Compare qw();
-use Socket qw(AF_INET SOCK_STREAM sockaddr_in pack_sockaddr_in inet_aton);
 use Bencode;
 use Data::Dumper;
 
@@ -15,41 +15,22 @@ $Data::Dumper::Sortkeys = 1;
 
 
 # fake Redis listener
-my $redis_listener;
-socket($redis_listener, AF_INET, SOCK_STREAM, 0) or die;
-bind($redis_listener, sockaddr_in(6379, inet_aton('203.0.113.42'))) or die;
-listen($redis_listener, 10) or die;
-
+my $redis_listener = redis_listen('203.0.113.42');
 my $redis_fd;
-
-
-sub redis_i {
-	my ($i, $n) = @_;
-	my $buf;
-	alarm(1);
-	recv($redis_fd, $buf, length($i), 0) or die;
-	alarm(0);
-	is($buf, $i, $n);
-}
-sub redis_io {
-	my ($i, $o, $n) = @_;
-	redis_i($i, $n);
-	send($redis_fd, $o, 0) or die;
-};
 
 
 $NGCP::Rtpengine::AutoTest::launch_cb = sub {
 	# accept Redis connection and read preamble
 
-	accept($redis_fd, $redis_listener) or die;
+	$redis_fd = redis_accept($redis_listener);
 
-	redis_io("*2\r\n\$4\r\nAUTH\r\n\$4\r\nauth\r\n",	"+OK\r\n",			"AUTH");
-	redis_io("*2\r\n\$6\r\nSELECT\r\n\$1\r\n2\r\n",		"+OK\r\n",			"SELECT 1");
-	redis_io("*1\r\n\$4\r\nINFO\r\n",			"\$13\r\nrole:master\r\n\r\n",	"INFO");
-	redis_io("*2\r\n\$4\r\nTYPE\r\n\$5\r\ncalls\r\n",	"+none\r\n",			"TYPE");
+	redis_expect($redis_fd, ['AUTH', 'auth'],	"+OK\r\n",			"AUTH");
+	redis_expect($redis_fd, ['SELECT', 2],		"+OK\r\n",			"SELECT 1");
+	redis_expect($redis_fd, ['INFO'],		info_reply('master', short => 1), "INFO");
+	redis_expect($redis_fd, ['TYPE', 'calls'],	"+none\r\n",			"TYPE");
 
-	redis_io("*1\r\n\$4\r\nPING\r\n",			"+PONG\r\n",			"PING");
-	redis_io("*2\r\n\$4\r\nKEYS\r\n\$1\r\n*\r\n",		"*0\r\n",			"KEYS");
+	redis_expect($redis_fd, ['PING'],		"+PONG\r\n",			"PING");
+	redis_expect($redis_fd, ['KEYS', '*'],		"*0\r\n",			"KEYS");
 };
 
 
@@ -62,24 +43,16 @@ autotest_start(qw(--config-file=none -t -1 -i foo/203.0.113.1 -i foo/2001:db8:43
 
 my $json_exp;
 $NGCP::Rtpengine::req_cb = sub {
-	redis_io("*1\r\n\$4\r\nPING\r\n", "+PONG\r\n", "req PING");
-	redis_i("*5\r\n\$3\r\nSET\r\n\$" . length(cid()) . "\r\n" . cid() . "\r\n\$", "req intro");
-	# dumbly expect 4-digit number as length
-	my $buf;
-	alarm(1);
-	recv($redis_fd, $buf, 6, 0) or die;
-	alarm(0);
-	is(substr($buf, 4, 2), "\r\n", "4-digit number");
-	my $len = int($buf);
-	alarm(1);
-	recv($redis_fd, $buf, $len, 0) or die;
-	alarm(0);
-	my $json = Bencode::bdecode($buf, 1);
+	redis_expect($redis_fd, ['PING'], "+PONG\r\n", "req PING");
+	# a record large enough to need more than one read is normal
+	my $c = redis_read($redis_fd);
+	is(join(' ', @$c[0, 1]), 'SET ' . cid(), "req intro");
+	ok(@$c == 5 && length($c->[2]), "record length");
+	my $json = Bencode::bdecode($c->[2], 1);
 	#print Dumper($json);
 	Test2::Tools::Compare::like($json, $json_exp, "JSON");
-	redis_io("\r\n\$2\r\nEX\r\n\$5\r\n86400\r\n",
-		"+OK\r\n",
-		"req outro");
+	is(join(' ', @$c[3, 4]), 'EX 86400', "req outro");
+	redis_send($redis_fd, "+OK\r\n");
 };
 
 
@@ -146,7 +119,7 @@ $json_exp = {
 		 'format_str' => '0 8',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880135180',
+		 'media_flags' => '274878038028',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -194,6 +167,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -202,6 +176,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -210,6 +185,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -218,6 +194,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -225,12 +202,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '',
 		  'component' => '1',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '65536',
 		  'rtcp_sibling' => '1',
@@ -242,7 +223,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '',
 		  'component' => '2',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '131072',
 		  'rtcp_sibling' => '4294967295',
@@ -254,7 +237,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.1:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3000',
+		  'learned_endpoint' => '198.51.100.1:3000',
 		  'media' => '0',
 		  'ps_flags' => '68222976',
 		  'rtcp_sibling' => '3',
@@ -266,7 +251,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.1:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3001',
+		  'learned_endpoint' => '198.51.100.1:3001',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -403,7 +390,7 @@ $json_exp = {
 		 'format_str' => '8',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880200716',
+		 'media_flags' => '274878103564',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -449,6 +436,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -457,6 +445,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -465,6 +454,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -473,6 +463,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -480,12 +471,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.4:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.4:3000',
+		  'learned_endpoint' => '198.51.100.4:3000',
 		  'media' => '1',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -497,7 +492,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.4:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.4:3001',
+		  'learned_endpoint' => '198.51.100.4:3001',
 		  'media' => '1',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -509,7 +506,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.1:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3000',
+		  'learned_endpoint' => '198.51.100.1:3000',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '3',
@@ -521,7 +520,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.1:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3001',
+		  'learned_endpoint' => '198.51.100.1:3001',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -663,7 +664,7 @@ $json_exp = {
 		 'format_str' => '8',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880200716',
+		 'media_flags' => '274878103564',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -709,6 +710,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -717,6 +719,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -725,6 +728,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -733,6 +737,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -740,12 +745,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.4:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.4:3000',
+		  'learned_endpoint' => '198.51.100.4:3000',
 		  'media' => '1',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -757,7 +766,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.4:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.4:3001',
+		  'learned_endpoint' => '198.51.100.4:3001',
 		  'media' => '1',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -769,7 +780,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.1:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3000',
+		  'learned_endpoint' => '198.51.100.1:3000',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '3',
@@ -781,7 +794,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.1:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3001',
+		  'learned_endpoint' => '198.51.100.1:3001',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -923,7 +938,7 @@ $json_exp = {
 		 'format_str' => '0 8',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880135180',
+		 'media_flags' => '274878038028',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -971,6 +986,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -979,6 +995,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -987,6 +1004,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -995,6 +1013,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -1002,12 +1021,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '',
 		  'component' => '1',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '65536',
 		  'rtcp_sibling' => '1',
@@ -1019,7 +1042,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '',
 		  'component' => '2',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '131072',
 		  'rtcp_sibling' => '4294967295',
@@ -1031,7 +1056,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.14:6088',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6088',
+		  'learned_endpoint' => '198.51.100.14:6088',
 		  'media' => '0',
 		  'ps_flags' => '68222976',
 		  'rtcp_sibling' => '3',
@@ -1043,7 +1070,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.14:6089',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6089',
+		  'learned_endpoint' => '198.51.100.14:6089',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -1179,7 +1208,7 @@ $json_exp = {
 		 'format_str' => '0 8',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880200716',
+		 'media_flags' => '274878103564',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -1227,6 +1256,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -1235,6 +1265,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -1243,6 +1274,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -1251,6 +1283,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -1258,12 +1291,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.14:6090',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6090',
+		  'learned_endpoint' => '198.51.100.14:6090',
 		  'media' => '1',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -1275,7 +1312,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.14:6091',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6091',
+		  'learned_endpoint' => '198.51.100.14:6091',
 		  'media' => '1',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -1287,7 +1326,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.14:6088',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6088',
+		  'learned_endpoint' => '198.51.100.14:6088',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '3',
@@ -1299,7 +1340,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.14:6089',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6089',
+		  'learned_endpoint' => '198.51.100.14:6089',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -1467,7 +1510,7 @@ $json_exp = {
                          'format_str' => '0 8',
                          'index' => '1',
                          'logical_intf' => 'foo',
-                         'media_flags' => '274880200716',
+                         'media_flags' => '274878103564',
                          'protocol' => 'RTP/AVP',
                          'ptime' => '0',
                          'tag' => '1',
@@ -1489,7 +1532,7 @@ $json_exp = {
                          'format_str' => '0 8',
                          'index' => '1',
                          'logical_intf' => 'foo',
-                         'media_flags' => '274880004100',
+                         'media_flags' => '274877906948',
                          'protocol' => 'RTP/AVP',
                          'ptime' => '0',
                          'tag' => '2',
@@ -1500,7 +1543,7 @@ $json_exp = {
                          'format_str' => '0 8',
                          'index' => '2',
                          'logical_intf' => 'foo',
-                         'media_flags' => '274880004100',
+                         'media_flags' => '274877906948',
                          'protocol' => 'RTP/AVP',
                          'ptime' => '0',
                          'tag' => '2',
@@ -1561,6 +1604,7 @@ $json_exp = {
           'rtp_sinks-6' => [],
           'rtp_sinks-7' => [],
           'sfd-0' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1569,6 +1613,7 @@ $json_exp = {
                        'stream' => '0'
                      },
           'sfd-1' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1577,6 +1622,7 @@ $json_exp = {
                        'stream' => '1'
                      },
           'sfd-2' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1585,6 +1631,7 @@ $json_exp = {
                        'stream' => '2'
                      },
           'sfd-3' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1593,6 +1640,7 @@ $json_exp = {
                        'stream' => '3'
                      },
           'sfd-4' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1601,6 +1649,7 @@ $json_exp = {
                        'stream' => '4'
                      },
           'sfd-5' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1609,6 +1658,7 @@ $json_exp = {
                        'stream' => '5'
                      },
           'sfd-6' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1617,6 +1667,7 @@ $json_exp = {
                        'stream' => '6'
                      },
           'sfd-7' => {
+                       'confirmed' => '0',
                        'fd' => qr/^\d+$/,
                        'local_intf_uid' => '0',
                        'localport' => qr/^\d+$/,
@@ -1624,13 +1675,18 @@ $json_exp = {
                        'pref_family' => 'IP4',
                        'stream' => '7'
                      },
+          'ssrc_out_table-0' => [],
+          'ssrc_out_table-1' => [],
+          'ssrc_out_table-2' => [],
           'ssrc_table-0' => [],
           'ssrc_table-1' => [],
           'ssrc_table-2' => [],
           'stream-0' => {
                           'advertised_endpoint' => '198.51.100.14:6090',
                           'component' => '1',
+                          'el_flags' => '3',
                           'endpoint' => '198.51.100.14:6090',
+                          'learned_endpoint' => '198.51.100.14:6090',
                           'media' => '1',
                           'ps_flags' => '1114112',
                           'rtcp_sibling' => '1',
@@ -1642,7 +1698,9 @@ $json_exp = {
           'stream-1' => {
                           'advertised_endpoint' => '198.51.100.14:6091',
                           'component' => '2',
+                          'el_flags' => '3',
                           'endpoint' => '198.51.100.14:6091',
+                          'learned_endpoint' => '198.51.100.14:6091',
                           'media' => '1',
                           'ps_flags' => '1179649',
                           'rtcp_sibling' => '4294967295',
@@ -1654,7 +1712,9 @@ $json_exp = {
           'stream-2' => {
                           'advertised_endpoint' => '198.51.100.14:6088',
                           'component' => '1',
+                          'el_flags' => '3',
                           'endpoint' => '198.51.100.14:6088',
+                          'learned_endpoint' => '198.51.100.14:6088',
                           'media' => '0',
                           'ps_flags' => '1114112',
                           'rtcp_sibling' => '3',
@@ -1666,7 +1726,9 @@ $json_exp = {
           'stream-3' => {
                           'advertised_endpoint' => '198.51.100.14:6089',
                           'component' => '2',
+                          'el_flags' => '3',
                           'endpoint' => '198.51.100.14:6089',
+                          'learned_endpoint' => '198.51.100.14:6089',
                           'media' => '0',
                           'ps_flags' => '1179649',
                           'rtcp_sibling' => '4294967295',
@@ -1678,7 +1740,9 @@ $json_exp = {
           'stream-4' => {
                           'advertised_endpoint' => '',
                           'component' => '1',
+                          'el_flags' => '0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => '2',
                           'ps_flags' => '65536',
                           'rtcp_sibling' => '5',
@@ -1690,7 +1754,9 @@ $json_exp = {
           'stream-5' => {
                           'advertised_endpoint' => '',
                           'component' => '2',
+                          'el_flags' => '0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => '2',
                           'ps_flags' => '131072',
                           'rtcp_sibling' => '4294967295',
@@ -1702,7 +1768,9 @@ $json_exp = {
           'stream-6' => {
                           'advertised_endpoint' => '',
                           'component' => '1',
+                          'el_flags' => '0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => '3',
                           'ps_flags' => '65536',
                           'rtcp_sibling' => '7',
@@ -1714,7 +1782,9 @@ $json_exp = {
           'stream-7' => {
                           'advertised_endpoint' => '',
                           'component' => '2',
+                          'el_flags' => '0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => '3',
                           'ps_flags' => '131072',
                           'rtcp_sibling' => '4294967295',
@@ -1822,12 +1892,12 @@ a=rtcp:PORT
 SDP
 
 
-$json_exp->{'media-1'}{media_flags} = '274880200716';
+$json_exp->{'media-1'}{media_flags} = '274878103564';
 $json_exp->{'media-0'}{media_flags} = '274877972492';
 $json_exp->{'media-2'}{format_str} = '8';
-$json_exp->{'media-2'}{media_flags} = '274880069636';
+$json_exp->{'media-2'}{media_flags} = '274877972484';
 $json_exp->{'media-3'}{format_str} = '8';
-$json_exp->{'media-3'}{media_flags} = '274880069636';
+$json_exp->{'media-3'}{media_flags} = '274877972484';
 $json_exp->{'payload_types-2'}[0] = '8/PCMA/8000//0/20//';
 $#{$json_exp->{'payload_types-2'}} = 0;
 $json_exp->{'payload_types-3'}[0] = '8/PCMA/8000//0/20//';
@@ -1835,16 +1905,24 @@ $#{$json_exp->{'payload_types-3'}} = 0;
 $json_exp->{'stream-1'}{ps_flags} = '1179649';
 $json_exp->{'stream-3'}{ps_flags} = '1179649';
 $json_exp->{'stream-4'}{advertised_endpoint} = '198.51.100.14:6092';
+$json_exp->{'stream-4'}{el_flags} = '3';
 $json_exp->{'stream-4'}{endpoint} = '198.51.100.14:6092';
+$json_exp->{'stream-4'}{learned_endpoint} = '198.51.100.14:6092';
 $json_exp->{'stream-4'}{ps_flags} = '1114112';
 $json_exp->{'stream-5'}{advertised_endpoint} = '198.51.100.14:6093';
+$json_exp->{'stream-5'}{el_flags} = '3';
 $json_exp->{'stream-5'}{endpoint} = '198.51.100.14:6093';
+$json_exp->{'stream-5'}{learned_endpoint} = '198.51.100.14:6093';
 $json_exp->{'stream-5'}{ps_flags} = '1179649';
 $json_exp->{'stream-6'}{advertised_endpoint} = '198.51.100.14:6094';
+$json_exp->{'stream-6'}{el_flags} = '3';
 $json_exp->{'stream-6'}{endpoint} = '198.51.100.14:6094';
+$json_exp->{'stream-6'}{learned_endpoint} = '198.51.100.14:6094';
 $json_exp->{'stream-6'}{ps_flags} = '1114112';
 $json_exp->{'stream-7'}{advertised_endpoint} = '198.51.100.14:6095';
+$json_exp->{'stream-7'}{el_flags} = '3';
 $json_exp->{'stream-7'}{endpoint} = '198.51.100.14:6095';
+$json_exp->{'stream-7'}{learned_endpoint} = '198.51.100.14:6095';
 $json_exp->{'stream-7'}{ps_flags} = '1179649';
 
 subscribe_answer('sub to multiple tags',
@@ -1924,6 +2002,7 @@ $json_exp = {
   'rtp_sinks-0' => [],
   'rtp_sinks-1' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -1932,6 +2011,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -1939,11 +2019,14 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '1'
 	     },
+  'ssrc_out_table-0' => [],
   'ssrc_table-0' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.14:6042',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6042',
+		  'learned_endpoint' => '198.51.100.14:6042',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -1955,7 +2038,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.14:6043',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6043',
+		  'learned_endpoint' => '198.51.100.14:6043',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2074,7 +2159,7 @@ $json_exp = {
 		 'format_str' => '0 8 9',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880004100',
+		 'media_flags' => '274877906948',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -2105,6 +2190,7 @@ $json_exp = {
   'rtp_sinks-2' => [],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2113,6 +2199,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2121,6 +2208,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2129,6 +2217,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2136,12 +2225,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.14:6042',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6042',
+		  'learned_endpoint' => '198.51.100.14:6042',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -2153,7 +2246,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.14:6043',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6043',
+		  'learned_endpoint' => '198.51.100.14:6043',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2165,7 +2260,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '',
 		  'component' => '1',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '65536',
 		  'rtcp_sibling' => '3',
@@ -2177,7 +2274,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '',
 		  'component' => '2',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '131072',
 		  'rtcp_sibling' => '4294967295',
@@ -2310,7 +2409,7 @@ $json_exp = {
 		 'format_str' => '0',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880069636',
+		 'media_flags' => '274877972484',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -2341,6 +2440,7 @@ $json_exp = {
   'rtp_sinks-2' => [],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2349,6 +2449,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2357,6 +2458,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2365,6 +2467,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2372,12 +2475,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.14:6042',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6042',
+		  'learned_endpoint' => '198.51.100.14:6042',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -2389,7 +2496,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.14:6043',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6043',
+		  'learned_endpoint' => '198.51.100.14:6043',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2401,7 +2510,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.14:6044',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6044',
+		  'learned_endpoint' => '198.51.100.14:6044',
 		  'media' => '1',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '3',
@@ -2413,7 +2524,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.14:6045',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6045',
+		  'learned_endpoint' => '198.51.100.14:6045',
 		  'media' => '1',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2560,7 +2673,7 @@ $json_exp = {
 		 'format_str' => '0',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880069636',
+		 'media_flags' => '274877972484',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -2571,7 +2684,7 @@ $json_exp = {
 		 'format_str' => '0 8 9',
 		 'index' => '1',
 		 'logical_intf' => 'foo',
-		 'media_flags' => '274880004100',
+		 'media_flags' => '274877906948',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '2',
@@ -2614,6 +2727,7 @@ $json_exp = {
   'rtp_sinks-4' => [],
   'rtp_sinks-5' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2622,6 +2736,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2630,6 +2745,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2638,6 +2754,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2646,6 +2763,7 @@ $json_exp = {
 	       'stream' => '3'
 	     },
   'sfd-4' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2654,6 +2772,7 @@ $json_exp = {
 	       'stream' => '4'
 	     },
   'sfd-5' => {
+	       'confirmed' => '0',
 	       'fd' => qr//,
 	       'local_intf_uid' => '0',
 	       'localport' => qr//,
@@ -2661,13 +2780,18 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '5'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
+  'ssrc_out_table-2' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'ssrc_table-2' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '198.51.100.14:6042',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6042',
+		  'learned_endpoint' => '198.51.100.14:6042',
 		  'media' => '0',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '1',
@@ -2679,7 +2803,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '198.51.100.14:6043',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6043',
+		  'learned_endpoint' => '198.51.100.14:6043',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2691,7 +2817,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.14:6044',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6044',
+		  'learned_endpoint' => '198.51.100.14:6044',
 		  'media' => '1',
 		  'ps_flags' => '1114112',
 		  'rtcp_sibling' => '3',
@@ -2703,7 +2831,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.14:6045',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.14:6045',
+		  'learned_endpoint' => '198.51.100.14:6045',
 		  'media' => '1',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -2715,7 +2845,9 @@ $json_exp = {
   'stream-4' => {
 		  'advertised_endpoint' => '',
 		  'component' => '1',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '2',
 		  'ps_flags' => '65536',
 		  'rtcp_sibling' => '5',
@@ -2727,7 +2859,9 @@ $json_exp = {
   'stream-5' => {
 		  'advertised_endpoint' => '',
 		  'component' => '2',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '2',
 		  'ps_flags' => '131072',
 		  'rtcp_sibling' => '4294967295',
@@ -2816,13 +2950,17 @@ a=rtcp:PORT
 SDP
 
 $json_exp->{'media-2'}{format_str} = '0';
-$json_exp->{'media-2'}{media_flags} = '274880069636';
+$json_exp->{'media-2'}{media_flags} = '274877972484';
 $json_exp->{'stream-1'}{ps_flags}  = '1179649';
 $json_exp->{'stream-4'}{advertised_endpoint} = '198.51.100.14:6046';
+$json_exp->{'stream-4'}{el_flags}  = '3';
 $json_exp->{'stream-4'}{endpoint}  = '198.51.100.14:6046';
+$json_exp->{'stream-4'}{learned_endpoint} = '198.51.100.14:6046';
 $json_exp->{'stream-4'}{ps_flags}  = '1114112';
 $json_exp->{'stream-5'}{advertised_endpoint} = '198.51.100.14:6047';
+$json_exp->{'stream-5'}{el_flags}  = '3';
 $json_exp->{'stream-5'}{endpoint}  = '198.51.100.14:6047';
+$json_exp->{'stream-5'}{learned_endpoint} = '198.51.100.14:6047';
 $json_exp->{'stream-5'}{ps_flags}  = '1179649';
 
 subscribe_answer('publish/subscribe',
@@ -2838,5 +2976,83 @@ SDP
 
 
 
+
+
+
+# the output SRTP index, including the ROC, is written to the record
+
+my ($sock_a, $sock_b) = new_call([qw(198.51.100.1 7188)], [qw(198.51.100.3 7190)]);
+
+$json_exp = {};
+
+my ($port_a, undef, $srtp_key_a) = offer('SRTP output index',
+	{ 'transport-protocol' => 'RTP/SAVP', DTLS => 'off', SDES => [ 'only-AES_CM_128_HMAC_SHA1_80' ] }, <<SDP);
+v=0
+o=- 1545997027 1 IN IP4 198.51.100.1
+s=tester
+t=0 0
+m=audio 7188 RTP/AVP 8
+c=IN IP4 198.51.100.1
+a=sendrecv
+----------------------------------
+v=0
+o=- 1545997027 1 IN IP4 198.51.100.1
+s=tester
+t=0 0
+m=audio PORT RTP/SAVP 8
+c=IN IP4 203.0.113.1
+a=rtpmap:8 PCMA/8000
+a=sendrecv
+a=rtcp:PORT
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:CRYPTO128
+SDP
+
+my ($port_b) = answer('SRTP output index', { }, <<SDP);
+v=0
+o=- 1545997027 1 IN IP4 198.51.100.3
+s=tester
+t=0 0
+m=audio 7190 RTP/SAVP 8
+c=IN IP4 198.51.100.3
+a=sendrecv
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:DVM+BTeYX2UI1LaA9bgXrcBEDBxoItA9/39fSoRF
+----------------------------------
+v=0
+o=- 1545997027 1 IN IP4 198.51.100.3
+s=tester
+t=0 0
+m=audio PORT RTP/AVP 8
+c=IN IP4 203.0.113.1
+a=rtpmap:8 PCMA/8000
+a=sendrecv
+a=rtcp:PORT
+SDP
+
+my $srtp_ctx = {
+	cs => $NGCP::Rtpclient::SRTP::crypto_suites{AES_CM_128_HMAC_SHA1_80},
+	key => $srtp_key_a,
+};
+
+# the first packet confirms the peer address, which writes the record
+snd($sock_a, $port_b, rtp(8, 65534, 3000, 0x1234, "\x00" x 160));
+$NGCP::Rtpengine::req_cb->();
+srtp_rcv($sock_b, $port_a, rtpm(8, 65534, 3000, 0x1234, "\x00" x 160), $srtp_ctx);
+snd($sock_a, $port_b, rtp(8, 65535, 3160, 0x1234, "\x00" x 160));
+srtp_rcv($sock_b, $port_a, rtpm(8, 65535, 3160, 0x1234, "\x00" x 160), $srtp_ctx);
+snd($sock_a, $port_b, rtp(8, 0, 3320, 0x1234, "\x00" x 160));
+srtp_rcv($sock_b, $port_a, rtpm(8, 0, 3320, 0x1234, "\x00" x 160), $srtp_ctx);
+
+$json_exp = {
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [
+			  {
+			    'out_payload_type' => '8',
+			    'out_srtcp_index' => '0',
+			    'out_srtp_index' => '65536',
+			    'ssrc' => '4660'
+			  }
+			],
+};
+rtpe_req('delete', 'SRTP output index', { 'delete delay' => 10 });
 
 done_testing();

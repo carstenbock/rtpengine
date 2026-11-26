@@ -40,6 +40,10 @@ static const char *ng_sdes_option(str *s, unsigned int idx, helper_arg arg) {
 	if (call_ng_flags_prefix(s, "order:", call_ng_flags_str_q_multi, &out->sdes_order))
 		return NULL;
 
+	/* Our own master key and salt for a crypto suite */
+	if (call_ng_flags_prefix(s, "key-", call_ng_flags_str_q_multi, &out->sdes_keys))
+		return NULL;
+
 	/* Crypto suite preferences for the offerer */
 	if (call_ng_flags_prefix(s, "offerer_pref:", call_ng_flags_str_q_multi,
 					&out->sdes_offerer_pref))
@@ -377,9 +381,7 @@ static const char *call_ng_flags_list(const ng_parser_t *parser, parser_arg list
 			ilog(LOG_DEBUG, "Ignoring non-list non-string value");
 		return NULL;
 	}
-	parser->list_iter(parser, list, str_callback, item_callback, arg);
-
-	return NULL;
+	return parser->list_iter(parser, list, str_callback, item_callback, arg);
 }
 static const char *call_ng_flags_str_list(const ng_parser_t *parser, parser_arg list,
 		const char *(*callback)(str *, unsigned int, helper_arg), helper_arg arg)
@@ -440,6 +442,34 @@ static const char *call_ng_flags_bundle(str *s, unsigned int idx, helper_arg arg
 			break;
 		default:
 			ilog(LOG_WARN, "Unknown 'BUNDLE' flag encountered: '" STR_FORMAT "'",
+					STR_FMT(s));
+	}
+
+	return NULL;
+}
+
+static const char *call_ng_flags_dtls(str *s, unsigned int idx, sdp_ng_flags *out) {
+	switch (__csh_lookup(s)) {
+		case CSH_LOOKUP("passive"):
+			if (out->opmode == OP_ANSWER)
+				ilog(LOG_NOTICE, "Ignoring DTLS=passive flag in answer as it is too late");
+			else
+				out->dtls_passive = true;
+			break;
+		case CSH_LOOKUP("active"):
+			if (out->opmode == OP_ANSWER)
+				ilog(LOG_NOTICE, "Ignoring DTLS=active flag in answer as it is too late");
+			else
+				out->dtls_passive = false;
+			break;
+		case CSH_LOOKUP("no"):
+		case CSH_LOOKUP("off"):
+		case CSH_LOOKUP("disabled"):
+		case CSH_LOOKUP("disable"):
+			out->dtls_off = true;
+			break;
+		default:
+			ilog(LOG_WARN, "Unknown 'DTLS' flag encountered: '" STR_FORMAT "'",
 					STR_FMT(s));
 	}
 
@@ -526,6 +556,8 @@ static const char *call_ng_flags_supports(str *s, unsigned int idx, helper_arg a
 	sdp_ng_flags *out = arg.flags;
 	if (!str_cmp(s, "load limit"))
 		out->supports_load_limit = true;
+	else if (!str_cmp(s, "rollback"))
+		out->supports_rollback = true;
 	else
 		ilog(LOG_INFO | LOG_FLAG_LIMIT, "Optional feature '" STR_FORMAT "' not supported",
 				STR_FMT(s));
@@ -750,6 +782,9 @@ const char *call_ng_flags_flags(str *s, unsigned int idx, helper_arg arg) {
 		case CSH_LOOKUP("fatal"):
 			out->fatal = true;
 			break;
+		case CSH_LOOKUP("fast"):
+			out->fast = true;
+			break;
 		case CSH_LOOKUP("fragment"):
 			out->fragment = true;
 			break;
@@ -906,6 +941,10 @@ const char *call_ng_flags_flags(str *s, unsigned int idx, helper_arg arg) {
 		case CSH_LOOKUP("reset"):
 			out->reset = true;
 			break;
+		case CSH_LOOKUP("track-state"):
+		case CSH_LOOKUP("track state"):
+			out->track_state = true;
+			break;
 		case CSH_LOOKUP("single-codec"):
 		case CSH_LOOKUP("single codec"):
 			out->single_codec = true;
@@ -932,13 +971,25 @@ const char *call_ng_flags_flags(str *s, unsigned int idx, helper_arg arg) {
 		case CSH_LOOKUP("static codecs"):
 			out->static_codecs = true;
 			break;
+		case CSH_LOOKUP("stop-on-ingress"):
+		case CSH_LOOKUP("stop on ingress"):
+			out->stop_on_ingress = true;
+			break;
 		case CSH_LOOKUP("strict-source"):
 		case CSH_LOOKUP("strict source"):
 			out->strict_source = true;
 			break;
+		case CSH_LOOKUP("fixed-egress-SSRC"):
+		case CSH_LOOKUP("fixed egress SSRC"):
+			out->fixed_egress_ssrc = true;
+			break;
 		case CSH_LOOKUP("strip-extmap"):
 		case CSH_LOOKUP("strip extmap"):
 			return call_ng_flags_str_ht(STR_PTR("all"), 0, &out->rtpext_strip);
+		case CSH_LOOKUP("force-strip-extmap"):
+		case CSH_LOOKUP("force strip extmap"):
+			out->force_strip_extmap = true;
+			break;
 		case CSH_LOOKUP("symmetric-codecs"):
 		case CSH_LOOKUP("symmetric codecs"):
 			ilog(LOG_INFO, "Ignoring obsolete flag `symmetric-codecs`");
@@ -1076,7 +1127,6 @@ void call_ng_flags_init(sdp_ng_flags *out, enum ng_opmode opmode) {
 
 	out->trust_address = trust_address_def;
 	out->dtls_passive = dtls_passive_def;
-	out->dtls_reverse_passive = dtls_passive_def;
 	out->el_option = rtpe_config.endpoint_learning;
 	out->tos = 256;
 	out->delay_buffer = -1;
@@ -1085,6 +1135,8 @@ void call_ng_flags_init(sdp_ng_flags *out, enum ng_opmode opmode) {
 	out->digit = -1;
 	out->repeat_duration = -1;
 	out->frequencies = g_array_new(false, false, sizeof(int));
+	out->local_ports = g_array_new(false, false, sizeof(int));
+	out->from_local_ports = g_array_new(false, false, sizeof(int));
 	for (int i = 0; i < __MT_MAX; ++i)
 		out->sdp_media_remove[i] = false;
 	out->t38_version = -1;
@@ -1194,26 +1246,27 @@ static void call_ng_parse_block_mode(str *s, enum block_dtmf_mode *output) {
 }
 #endif
 
-static void call_ng_flags_freqs(const ng_parser_t *parser, parser_arg value, sdp_ng_flags *out);
-static const char *call_ng_flags_freqs_iter(const ng_parser_t *parser, parser_arg item, helper_arg arg) {
-	call_ng_flags_freqs(parser, item, arg.flags);
+// an integer, a string holding one, or a list of either
+static void call_ng_flags_int_array(const ng_parser_t *parser, parser_arg value, GArray *out);
+static const char *call_ng_flags_int_array_iter(const ng_parser_t *parser, parser_arg item, helper_arg arg) {
+	call_ng_flags_int_array(parser, item, arg.generic);
 	return NULL;
 }
-static void call_ng_flags_freqs(const ng_parser_t *parser, parser_arg value, sdp_ng_flags *out) {
+static void call_ng_flags_int_array(const ng_parser_t *parser, parser_arg value, GArray *out) {
 	unsigned int val;
 
 	if (parser->is_int(value)) {
 		val = parser->get_int(value);
-		g_array_append_val(out->frequencies, val);
+		g_array_append_val(out, val);
 	}
 	else if (parser->is_list(value))
-		parser->list_iter(parser, value, NULL, call_ng_flags_freqs_iter, out);
+		parser->list_iter(parser, value, NULL, call_ng_flags_int_array_iter, out);
 	else {
 		val = parser->get_int_str(value, 0);
 		if (val)
-			g_array_append_val(out->frequencies, val);
+			g_array_append_val(out, val);
 		else
-			ilog(LOG_WARN, "Invalid content type in `frequencies` list");
+			ilog(LOG_WARN, "Invalid content type in integer list");
 	}
 }
 
@@ -1397,6 +1450,68 @@ static const char *call_ng_tags_iter(const ng_parser_t *parser, parser_arg item,
 	return NULL;
 }
 
+const char *call_ng_flags_ice(str *s, unsigned int idx, sdp_ng_flags *out) {
+	switch (__csh_lookup(s)) {
+		case CSH_LOOKUP("remove"):
+			out->ice_option = ICE_REMOVE;
+			break;
+		case CSH_LOOKUP("force"):
+			out->ice_option = ICE_FORCE;
+			break;
+		case CSH_LOOKUP("default"):
+			out->ice_option = ICE_DEFAULT;
+			break;
+		case CSH_LOOKUP("optional"):
+			out->ice_option = ICE_OPTIONAL;
+			break;
+		case CSH_LOOKUP("force_relay"):
+		case CSH_LOOKUP("force-relay"):
+		case CSH_LOOKUP("force relay"):
+			out->ice_option = ICE_FORCE_RELAY;
+			break;
+		case CSH_LOOKUP("lite-no"):
+		case CSH_LOOKUP("lite-off"):
+		case CSH_LOOKUP("lite-none"):
+		case CSH_LOOKUP("no-lite"):
+			out->ice_lite_option = ICE_LITE_OFF;
+			break;
+		case CSH_LOOKUP("lite"):
+		case CSH_LOOKUP("lite-fw"):
+		case CSH_LOOKUP("lite-fwd"):
+		case CSH_LOOKUP("lite-forward"):
+		case CSH_LOOKUP("lite-offer"):
+			out->ice_lite_option = ICE_LITE_FWD;
+			break;
+		case CSH_LOOKUP("lite-backward"):
+		case CSH_LOOKUP("lite-backwards"):
+		case CSH_LOOKUP("lite-reverse"):
+		case CSH_LOOKUP("lite-answer"):
+		case CSH_LOOKUP("lite-back"):
+		case CSH_LOOKUP("lite-bkw"):
+		case CSH_LOOKUP("lite-bk"):
+			out->ice_lite_option = ICE_LITE_BKW;
+			break;
+		case CSH_LOOKUP("lite-both"):
+			out->ice_lite_option = ICE_LITE_BOTH;
+			break;
+		case CSH_LOOKUP("trickle"):
+			out->trickle_ice = true;
+			break;
+		case CSH_LOOKUP("ice2"):
+		case CSH_LOOKUP("ICE2"):
+			out->ice2 = true;
+			break;
+		case CSH_LOOKUP("reject"):
+			out->ice_reject = true;
+			break;
+		default:
+			ilog(LOG_WARN, "Unknown 'ICE' flag encountered: '" STR_FORMAT "'",
+					STR_FMT(s));
+	}
+
+	return NULL;
+}
+
 const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg value, helper_arg arg) {
 	str s = STR_NULL;
 	sdp_ng_flags *out = arg.flags;
@@ -1545,45 +1660,14 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			break;
 		case CSH_LOOKUP("DTLS"):
 		case CSH_LOOKUP("dtls"):
-			switch (__csh_lookup_n(1, &s)) {
-				case CSH_LOOKUP_N(1, "passive"):
-					out->dtls_passive = true;
-					break;
-				case CSH_LOOKUP_N(1, "active"):
-					out->dtls_passive = 0;
-					break;
-				case CSH_LOOKUP_N(1, "no"):
-				case CSH_LOOKUP_N(1, "off"):
-				case CSH_LOOKUP_N(1, "disabled"):
-				case CSH_LOOKUP_N(1, "disable"):
-					out->dtls_off = true;
-					break;
-				default:
-					ilog(LOG_WARN, "Unknown 'DTLS' flag encountered: '" STR_FORMAT "'",
-							STR_FMT(&s));
-			}
-			break;
+		case CSH_LOOKUP("DTLS-reverse"):
+		case CSH_LOOKUP("dtls-reverse"):
+			return call_ng_flags_str_list(parser, value, call_ng_flags_dtls, out);
 		case CSH_LOOKUP("DTLS fingerprint"):
 		case CSH_LOOKUP("DTLS-fingerprint"):
 		case CSH_LOOKUP("dtls fingerprint"):
 		case CSH_LOOKUP("dtls-fingerprint"):
 			out->dtls_fingerprint = s;
-			break;
-		case CSH_LOOKUP("DTLS-reverse"):
-		case CSH_LOOKUP("dtls-reverse"):
-		case CSH_LOOKUP("DTLS reverse"):
-		case CSH_LOOKUP("dtls reverse"):
-			switch (__csh_lookup_n(1, &s)) {
-				case CSH_LOOKUP_N(1, "passive"):
-					out->dtls_reverse_passive = true;
-					break;
-				case CSH_LOOKUP_N(1, "active"):
-					out->dtls_reverse_passive = 0;
-					break;
-				default:
-					ilog(LOG_WARN, "Unknown 'DTLS-reverse' flag encountered: '" STR_FORMAT "'",
-							STR_FMT(&s));
-			}
 			break;
 		case CSH_LOOKUP("DTMF-delay"):
 		case CSH_LOOKUP("DTMF delay"):
@@ -1636,7 +1720,11 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			break;
 		case CSH_LOOKUP("frequency"):
 		case CSH_LOOKUP("frequencies"):
-			call_ng_flags_freqs(parser, value, out);
+			call_ng_flags_int_array(parser, value, out->frequencies);
+			break;
+		case CSH_LOOKUP("from-local-port"):
+		case CSH_LOOKUP("from local port"):
+			call_ng_flags_int_array(parser, value, out->from_local_ports);
 			break;
 		case CSH_LOOKUP("from-interface"):
 		case CSH_LOOKUP("from interface"):
@@ -1667,29 +1755,7 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			break;
 		case CSH_LOOKUP("ICE"):
 		case CSH_LOOKUP("ice"):
-			switch (__csh_lookup_n(1, &s)) {
-				case CSH_LOOKUP_N(1, "remove"):
-					out->ice_option = ICE_REMOVE;
-					break;
-				case CSH_LOOKUP_N(1, "force"):
-					out->ice_option = ICE_FORCE;
-					break;
-				case CSH_LOOKUP_N(1, "default"):
-					out->ice_option = ICE_DEFAULT;
-					break;
-				case CSH_LOOKUP_N(1, "optional"):
-					out->ice_option = ICE_OPTIONAL;
-					break;
-				case CSH_LOOKUP_N(1, "force_relay"):
-				case CSH_LOOKUP_N(1, "force-relay"):
-				case CSH_LOOKUP_N(1, "force relay"):
-					out->ice_option = ICE_FORCE_RELAY;
-					break;
-				default:
-					ilog(LOG_WARN, "Unknown 'ICE' flag encountered: '" STR_FORMAT "'",
-							STR_FMT(&s));
-			}
-			break;
+			return call_ng_flags_str_list(parser, value, call_ng_flags_ice, out);
 		case CSH_LOOKUP("ICE-lite"):
 		case CSH_LOOKUP("ice-lite"):
 		case CSH_LOOKUP("ICE lite"):
@@ -1735,6 +1801,10 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			break;
 		case CSH_LOOKUP("instance"):
 			out->instance = s;
+			break;
+		case CSH_LOOKUP("local-port"):
+		case CSH_LOOKUP("local port"):
+			call_ng_flags_int_array(parser, value, out->local_ports);
 			break;
 		case CSH_LOOKUP("media address"):
 		case CSH_LOOKUP("media-address"):
@@ -1803,7 +1873,6 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			break;
 		case CSH_LOOKUP("recording-media-slot-offer"):
 			// This needs to be > 0
-			//out->media_rec_slot_offer = bencode_get_integer_str(value, out->media_rec_slot_offer);
 			out->media_rec_slot_offer = parser->get_int_str(value, out->media_rec_slot_offer);
 		break;
 		case CSH_LOOKUP("recording-media-slot-answer"):
@@ -1904,8 +1973,7 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 		case CSH_LOOKUP("rtpp flags"):;
 			/* s - list of rtpp flags */
 			out->rtpp_flags = true;
-			parse_rtpp_flags(&s, out);
-			break;
+			return parse_rtpp_flags(&s, out);
 		case CSH_LOOKUP("SDES"):
 		case CSH_LOOKUP("sdes"):
 			return call_ng_flags_str_list(parser, value, ng_sdes_option, out);
@@ -2027,8 +2095,7 @@ const char *call_ng_main_flags(const ng_parser_t *parser, str *key, parser_arg v
 			}
 			// naive approach: just parse them out every time
 			// TODO: improve this by pre-parsing the flags at startup
-			parse_rtpp_flags(tplate, out);
-			break;
+			return parse_rtpp_flags(tplate, out);
 		case CSH_LOOKUP("to-interface"):
 		case CSH_LOOKUP("to interface"):
 			out->direction[1] = s;
@@ -2138,11 +2205,17 @@ const char *call_ng_process_flags(sdp_ng_flags *out, ng_command_ctx_t *ctx) {
 	ctx->flags = out;
 
 	// check for default templates, "default" first
-	if (rtpe_default_signalling_templates[OP_OTHER].len)
-		parse_rtpp_flags(&rtpe_default_signalling_templates[OP_OTHER], out);
+	if (rtpe_default_signalling_templates[OP_OTHER].len) {
+		const char *err = parse_rtpp_flags(&rtpe_default_signalling_templates[OP_OTHER], out);
+		if (err)
+			return err;
+	}
 	// and then one matching the current command
-	if (ctx->opmode != OP_OTHER && rtpe_default_signalling_templates[ctx->opmode].len)
-		parse_rtpp_flags(&rtpe_default_signalling_templates[ctx->opmode], out);
+	if (ctx->opmode != OP_OTHER && rtpe_default_signalling_templates[ctx->opmode].len) {
+		const char *err = parse_rtpp_flags(&rtpe_default_signalling_templates[ctx->opmode], out);
+		if (err)
+			return err;
+	}
 
 	return parser->dict_iter(parser, ctx->req, call_ng_main_flags, out);
 }
@@ -2183,6 +2256,10 @@ void call_ng_free_flags(sdp_ng_flags *flags) {
 	str_case_value_ht_destroy_ptr(&flags->codec_set);
 	if (flags->frequencies)
 		g_array_free(flags->frequencies, true);
+	if (flags->local_ports)
+		g_array_free(flags->local_ports, true);
+	if (flags->from_local_ports)
+		g_array_free(flags->from_local_ports, true);
 
 #define X(x) t_queue_clear_full(&flags->x, str_free);
 RTPE_NG_FLAGS_STR_Q_PARAMS

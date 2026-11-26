@@ -104,6 +104,9 @@ extern const unsigned int num_crypto_suites;
 void crypto_init_main(void);
 
 const struct crypto_suite *crypto_find_suite(const str *);
+size_t crypto_key_salt_b64_len(const struct crypto_suite *);
+bool crypto_decode_key_salt(const struct crypto_suite *, const str *,
+		unsigned char [SRTP_MAX_MASTER_KEY_LEN + SRTP_MAX_MASTER_SALT_LEN]);
 int crypto_gen_session_key(struct crypto_context *, str *, unsigned char, unsigned int);
 void crypto_dump_keys(struct crypto_context *in, struct crypto_context *out);
 char *crypto_params_sdes_dump(const struct crypto_params_sdes *, char **);
@@ -140,7 +143,9 @@ INLINE int crypto_decrypt_rtcp(struct crypto_context *c, const struct rtcp_packe
 	return c->params.crypto_suite->decrypt_rtcp(c, rtcp, payload, index);
 }
 INLINE int crypto_init_session_key(struct crypto_context *c) {
-	return c->params.crypto_suite->session_key_init(c);
+	if (c->params.crypto_suite->session_key_init)
+		return c->params.crypto_suite->session_key_init(c);
+	return 0;
 }
 INLINE int crypto_cleanup_session_key(struct crypto_context *c) {
 	if (c->params.crypto_suite->session_key_cleanup)

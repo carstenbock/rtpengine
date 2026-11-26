@@ -31,6 +31,19 @@ is length($wav_file), 1644, 'embedded binary wav file';
 
 
 
+($cid, $ft, $port_a) = create('local port', { 'local-port' => 20090 }, <<SDP);
+v=0
+o=- SDP_VERSION IN IP4 203.0.113.1
+s=RTPE_VERSION
+t=0 0
+m=audio 20090 RTP/AVP 0 8
+c=IN IP4 203.0.113.1
+a=rtpmap:0 PCMU/8000
+a=rtpmap:8 PCMA/8000
+a=sendrecv
+a=rtcp:20091
+SDP
+
 if ($extended_tests) {
 
 ($sock_a, $sock_b) = new_call([qw(198.51.100.10 4070)], [qw(198.51.100.10 4072)]);
@@ -381,7 +394,7 @@ rtpe_req('unsubscribe', 'extended connect w "all" bidirectional', {
 		flags => [],
 });
 
-snd($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
+snd_no($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
 rcv_no($sock_a);
 rcv_no($sock_b);
 rcv_no($sock_c);
@@ -766,7 +779,7 @@ rtpe_req('unsubscribe', 'extended connect w from-tags bidirectional', {
 		flags => [],
 });
 
-snd($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
+snd_no($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
 rcv_no($sock_a);
 rcv_no($sock_b);
 rcv_no($sock_c);
@@ -1144,7 +1157,7 @@ rtpe_req('unsubscribe', 'extended connect w from-tags', {
 		flags => [],
 });
 
-snd($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
+snd_no($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
 rcv_no($sock_a);
 rcv_no($sock_b);
 rcv_no($sock_c);
@@ -1703,7 +1716,7 @@ rtpe_req('unsubscribe', 'extended connect bidirectional', {
 		flags => [],
 });
 
-snd($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
+snd_no($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
 rcv_no($sock_a);
 rcv_no($sock_b);
 rcv_no($sock_c);
@@ -2249,7 +2262,7 @@ rtpe_req('unsubscribe', 'extended connect', {
 		flags => [],
 });
 
-snd($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
+snd_no($sock_a, $port_b, rtp (0, 1011, 4760, 0x1234, "\x11" x 160));
 rcv_no($sock_a);
 rcv_no($sock_b);
 rcv_no($sock_c);
@@ -2575,7 +2588,9 @@ a=rtcp:PORT
 m=video PORT RTP/AVP 96 97
 c=IN IP4 203.0.113.1
 a=rtpmap:96 VP8/90000
+a=fmtp:96 max-fr:30;max-fs:1800
 a=rtpmap:97 VP9/90000
+a=fmtp:97 max-fr:30;max-fs:1800;profile-id=0
 a=sendrecv
 a=rtcp:PORT
 SDP

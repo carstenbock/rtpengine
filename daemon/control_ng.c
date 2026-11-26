@@ -205,7 +205,7 @@ static parser_arg __bencode_dictionary_add_dictionary(bencode_item_t *n, const c
 }
 static parser_arg __bencode_dictionary_add_dictionary_dup(bencode_item_t *n, const char *e) {
 	size_t len = strlen(e) + 1;
-	char *s = bencode_buffer_alloc(n->buffer, len);
+	char *s = arena_alloc(n->buffer, len);
 	memcpy(s, e, len);
 	return (parser_arg) bencode_dictionary_add_dictionary(n, s);
 }
@@ -214,7 +214,7 @@ static parser_arg __bencode_dictionary_add_list(bencode_item_t *n, const char *e
 }
 static parser_arg __bencode_dictionary_add_list_dup(bencode_item_t *n, const char *e) {
 	size_t len = strlen(e) + 1;
-	char *s = bencode_buffer_alloc(n->buffer, len);
+	char *s = arena_alloc(n->buffer, len);
 	memcpy(s, e, len);
 	return (parser_arg) bencode_dictionary_add_list(n, s);
 }
@@ -228,10 +228,10 @@ static str __bencode_collapse_str(ng_parser_ctx_t *ctx, bencode_item_t *a, void 
 	return bencode_collapse_str(a);
 }
 static const char *__bencode_strdup(ng_parser_ctx_t *ctx, const char *s) {
-	return bencode_strdup(ctx->buffer, s);
+	return arena_strdup(ctx->buffer, s);
 }
-static void __bencode_ctx_init(ng_parser_ctx_t *ctx, bencode_buffer_t *buf) {
-	bencode_buffer_init(buf);
+static void __bencode_ctx_init(ng_parser_ctx_t *ctx, arena_t *buf) {
+	arena_init(buf, g_malloc, g_free);
 	*ctx = (ng_parser_ctx_t) { .parser = &ng_parser_native, .buffer = buf };
 }
 
@@ -390,7 +390,8 @@ static const char *json_list_iter(const ng_parser_t *parser, JsonNode *list,
 		JsonNode *n = json_array_get_element(a, i);
 		const char *err = NULL;
 		if (json_node_get_node_type(n) == JSON_NODE_VALUE
-				&& json_node_get_value_type(n) == G_TYPE_STRING)
+				&& json_node_get_value_type(n) == G_TYPE_STRING
+				&& str_callback)
 		{
 			const char *s = json_node_get_string(n);
 			if (s)
@@ -498,7 +499,7 @@ static str json_collapse(ng_parser_ctx_t *ctx, JsonNode *a, void **to_free) {
 	json_node_unref(a);
 	return out;
 }
-static void json_ctx_init(ng_parser_ctx_t *ctx, bencode_buffer_t *buf) {
+static void json_ctx_init(ng_parser_ctx_t *ctx, arena_t *buf) {
 	*ctx = (ng_parser_ctx_t) { .parser = &ng_parser_json };
 }
 static str dummy_encode_len(char *out, const char *in, size_t in_len) {
@@ -709,7 +710,7 @@ struct control_ng_stats* get_control_ng_stats(const sockaddr_t *addr) {
 }
 
 static void __ng_buffer_free(ng_buffer *ngbuf) {
-	bencode_buffer_free(&ngbuf->buffer);
+	arena_free(&ngbuf->buffer);
 	if (ngbuf->ref)
 		obj_put_o(ngbuf->ref);
 	if (ngbuf->json)
@@ -924,9 +925,9 @@ send_resp:
 	CH(homer_trace_msg_out, hctx, reply);
 }
 
-int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const sockaddr_t *local,
-		void (*cb)(str *, str *, const endpoint_t *, const sockaddr_t *, void *),
-		void *p1, struct obj *ref)
+int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const endpoint_t *local,
+		void (*cb)(str *, str *, const endpoint_t *, const endpoint_t *, ng_cb_arg),
+		ng_cb_arg a, struct obj *ref)
 {
 	str data;
 	str_chr_str(&data, buf, ' ');
@@ -946,14 +947,14 @@ int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const sockad
 		ilogs(control, LOG_INFO, "Detected command from %s as a duplicate", addr);
 
 		ng_ctx hctx  = {.sin_ep = sin,
-				.local_ep = p1 ? &(((socket_t*)p1)->local) : NULL,
+				.local_ep = local ?: NULL,
 				.cookie = cookie,
 				.command = cached->command,
 				.callid = cached->callid,
 				.should_trace = should_trace_msg(cached->command)};
 
 		CH(homer_trace_msg_in, &hctx, &data);
-		cb(&cookie, &cached->reply, sin, local, p1);
+		cb(&cookie, &cached->reply, sin, local, a);
 		CH(homer_trace_msg_out, &hctx, &cached->reply);
 
 		cache_entry_free(cached);
@@ -964,37 +965,36 @@ int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const sockad
 	g_autoptr(ng_buffer) ngbuf = NULL;
 
 	ng_ctx hctx = {.sin_ep = sin,
-			.local_ep = p1 ? &(((socket_t*)p1)->local) : NULL,
+			.local_ep = local ?: NULL,
 			.cookie = cookie,
 			.command = -1};
 
 	control_ng_process_payload(trace_ng ? &hctx : NULL,
 								&reply, &data, sin, addr, ref, &ngbuf);
 
-	cb(&cookie, &reply, sin, local, p1);
+	cb(&cookie, &reply, sin, local, a);
 	cache_entry ce = {.reply = reply, .command = hctx.command, .callid = hctx.callid};
 	cookie_cache_insert(&ng_cookie_cache, &cookie, &ce);
 
 	return 0;
 }
 
-int control_ng_process_plain(str *data, const endpoint_t *sin, char *addr, const sockaddr_t *local,
-		void (*cb)(str *, str *, const endpoint_t *, const sockaddr_t *, void *),
-		void *p1, struct obj *ref)
+int control_ng_process_plain(str *data, const endpoint_t *sin, char *addr, const endpoint_t *local,
+		void (*cb)(str *, str *, const endpoint_t *, const endpoint_t *, ng_cb_arg),
+		ng_cb_arg a, struct obj *ref)
 {
 	g_autoptr(ng_buffer) ngbuf = NULL;
 
 	str reply;
 	control_ng_process_payload(NULL, &reply, data, sin, addr, ref, &ngbuf);
-	cb(NULL, &reply, sin, local, p1);
+	cb(NULL, &reply, sin, local, a);
 
 	return 0;
 }
 
-INLINE void control_ng_send_generic(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from,
-		void *p1)
+INLINE void control_ng_send_generic(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		socket_t *ul)
 {
-	socket_t *ul = p1;
 	struct iovec iov[3];
 	unsigned int iovlen;
 
@@ -1007,13 +1007,17 @@ INLINE void control_ng_send_generic(str *cookie, str *body, const endpoint_t *si
 	iov[2].iov_base = body->s;
 	iov[2].iov_len = body->len;
 
-	socket_sendiov(ul, iov, iovlen, sin, from);
+	socket_sendiov(ul, iov, iovlen, sin, &from->address);
 }
-static void control_ng_send(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from, void *p1) {
-	control_ng_send_generic(cookie, body, sin, NULL, p1);
+static void control_ng_send(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		socket_t *s)
+{
+	control_ng_send_generic(cookie, body, sin, NULL, s);
 }
-static void control_ng_send_from(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from, void *p1) {
-	control_ng_send_generic(cookie, body, sin, from, p1);
+static void control_ng_send_from(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		socket_t *s)
+{
+	control_ng_send_generic(cookie, body, sin, from, s);
 }
 
 static void control_ng_incoming(struct obj *obj, struct udp_buffer *udp_buf)

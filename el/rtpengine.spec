@@ -1,5 +1,5 @@
 Name:		ngcp-rtpengine
-Version:	26.2.0.0+0~mr26.2.0.0
+Version:	27.0.0.0+0~mr27.0.0.0
 Release:	1%{?dist}
 Summary:	The Sipwise NGCP rtpengine daemon
 Group:		System Environment/Daemons

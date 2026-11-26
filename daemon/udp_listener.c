@@ -38,10 +38,11 @@ static void udp_listener_incoming(int fd, void *p) {
 			udp_buf = obj_alloc0(struct udp_buffer, NULL);
 			udp_buf->str.s = udp_buf->buf + RTP_BUFFER_HEAD_ROOM;
 			udp_buf->listener = cb->ul;
+			udp_buf->local_addr.port = cb->ul->local.port;
 		}
 
 		len = socket_recvfrom_to(udp_buf->listener, udp_buf->str.s, MAX_UDP_LENGTH, &udp_buf->sin,
-				&udp_buf->local_addr);
+				&udp_buf->local_addr.address);
 		if (len < 0) {
 			if (errno == EINTR)
 				continue;
@@ -91,7 +92,7 @@ int udp_listener_init(socket_t *sock, const endpoint_t *ep,
 	socket_pktinfo(sock);
 
 	ZERO(i);
-	i.fd = sock->fd;
+	i.u.fd = sock->fd;
 	i.closed = udp_listener_closed;
 	i.readable = udp_listener_incoming;
 	i.obj = &cb->obj;

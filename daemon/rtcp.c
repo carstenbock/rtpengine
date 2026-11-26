@@ -516,8 +516,8 @@ static int rtcp_generic(struct rtcp_chain_element *el, struct rtcp_process_ctx *
 	return 0;
 }
 
-static int rtcp_Xr(struct rtcp_chain_element *el) {
-	if (el->len < el->rtcp_packet->header.count * sizeof(struct report_block))
+static int rtcp_Xr(struct rtcp_chain_element *el, size_t header_size) {
+	if (el->len < header_size + el->rtcp_packet->header.count * sizeof(struct report_block))
 		return -1;
 	return 0;
 }
@@ -535,7 +535,7 @@ static void rtcp_rr_list(const struct rtcp_packet *common, struct report_block *
 
 
 static int rtcp_sr(struct rtcp_chain_element *el, struct rtcp_process_ctx *log_ctx) {
-	if (rtcp_Xr(el))
+	if (rtcp_Xr(el, sizeof(struct sender_report_packet)))
 		return -1;
 	CAH(common, &el->sr->rtcp);
 	CAH(sr, el->sr);
@@ -544,7 +544,7 @@ static int rtcp_sr(struct rtcp_chain_element *el, struct rtcp_process_ctx *log_c
 }
 
 static int rtcp_rr(struct rtcp_chain_element *el, struct rtcp_process_ctx *log_ctx) {
-	if (rtcp_Xr(el))
+	if (rtcp_Xr(el, sizeof(struct receiver_report_packet)))
 		return -1;
 	CAH(common, &el->rr->rtcp);
 	rtcp_rr_list(&el->rr->rtcp, el->rr->reports, log_ctx);
@@ -1302,7 +1302,7 @@ static void transcode_rr(struct rtcp_process_ctx *ctx, struct report_block *rr) 
 		return;
 
 	// reverse SSRC mapping
-	struct ssrc_entry_call *map_ctx = get_ssrc(ctx->scratch.rr.ssrc, &ctx->mp->media->ssrc_hash_out);
+	struct ssrc_entry_call *map_ctx = get_ssrc_no_move(ctx->scratch.rr.ssrc, &ctx->mp->media->ssrc_hash_out);
 	if (!map_ctx)
 		return;
 	rr->ssrc = htonl(map_ctx->ssrc_map_out);
@@ -1311,7 +1311,7 @@ static void transcode_rr(struct rtcp_process_ctx *ctx, struct report_block *rr) 
 		return;
 
 	// for reception stats
-	struct ssrc_entry_call *input_ctx = get_ssrc(map_ctx->ssrc_map_out,
+	struct ssrc_entry_call *input_ctx = get_ssrc_no_move(map_ctx->ssrc_map_out,
 			&ctx->mp->media_out->ssrc_hash_in);
 	if (!input_ctx)
 		return;
@@ -1325,7 +1325,7 @@ static void transcode_rr(struct rtcp_process_ctx *ctx, struct report_block *rr) 
 	if (!packets)
 		goto out;
 
-	unsigned int lost = input_ctx->packets_lost;
+	unsigned int lost = ssrc_packets_lost(input_ctx);
 	unsigned int dupes = input_ctx->duplicates;
 	unsigned int tot_lost = lost - dupes; // can be negative/rollover
 
@@ -1407,6 +1407,62 @@ void rtcp_init(void) {
 
 
 
+// Send generated RTCP to Homer in the same JSON format used for received RTCP.
+static void rtcp_homer_generated(call_t *c, struct sender_report_packet *sr,
+		struct ssrc_sender_report *ssr, ssrc_rr_q *srrs, struct call_media *media,
+		uint32_t ssrc, const endpoint_t *src, const endpoint_t *dst)
+{
+	struct rtcp_process_ctx ctx;
+	struct sdes_chunk chunk;
+	struct sdes_item item;
+	struct source_description_packet sdes;
+
+	if (!rtcp_handlers.homer->init)
+		return;
+
+	ZERO(ctx);
+	rtcp_handlers.homer->init(&ctx);
+
+	ctx.scratch_common_ssrc = ssrc;
+	ctx.scratch.sr = *ssr;
+	ctx.scratch.sr.ssrc = ssrc;
+
+	rtcp_handlers.homer->sr(&ctx, sr);
+	rtcp_handlers.homer->rr_list_start(&ctx, &sr->rtcp);
+
+	for (__auto_type l = srrs->head; l; l = l->next) {
+		struct ssrc_receiver_report *srr = l->data;
+		ctx.scratch.rr = *srr;
+		rtcp_handlers.homer->rr(&ctx, NULL);
+	}
+
+	rtcp_handlers.homer->rr_list_end(&ctx);
+
+	ZERO(sdes);
+	sdes.header.count = 1;
+	rtcp_handlers.homer->sdes_list_start(&ctx, &sdes);
+
+	ZERO(chunk);
+	chunk.ssrc = htonl(ssrc);
+
+	ZERO(item);
+	item.type = SDES_TYPE_CNAME;
+	item.length = rtpe_instance_id.len;
+	rtcp_handlers.homer->sdes_item(&ctx, &chunk, &item, rtpe_instance_id.s);
+
+	if (media->bundle) {
+		ZERO(item);
+		item.type = SDES_TYPE_MID;
+		item.length = media->media_id.len;
+		rtcp_handlers.homer->sdes_item(&ctx, &chunk, &item, media->media_id.s);
+	}
+
+	rtcp_handlers.homer->sdes_list_end(&ctx);
+	rtcp_handlers.homer->finish(&ctx, c, src, dst, rtpe_now);
+}
+
+
+
 static GString *rtcp_sender_report(struct ssrc_sender_report *ssr,
 		uint32_t ssrc, uint32_t ssrc_out, uint32_t ts, uint32_t packets, uint32_t octets, ssrc_q *rrs,
 		ssrc_rr_q *srrs, struct call_media *media)
@@ -1461,14 +1517,14 @@ static GString *rtcp_sender_report(struct ssrc_sender_report *ssr,
 			uint32_t ntp_middle_bits = 0;
 			mutex_lock(&s->h.lock);
 			if (s->sender_reports.length) {
-				struct ssrc_time_item *si = s->sender_reports.tail->data;
-				tv_diff = rtpe_now - si->received;
-				ntp_middle_bits = si->ntp_middle_bits;
+				__auto_type si = s->sender_reports.tail->data;
+				tv_diff = rtpe_now - si->time_item.received;
+				ntp_middle_bits = si->time_item.ntp_middle_bits;
 			}
-			uint32_t jitter = s->jitter;
+			uint32_t jitter = ssrc_jitter(s);
 			mutex_unlock(&s->h.lock);
 
-			uint64_t lost = s->packets_lost;
+			uint64_t lost = ssrc_packets_lost(s);
 			uint64_t tot = atomic64_get(&s->stats->packets);
 
 			*rr = (struct report_block) {
@@ -1566,14 +1622,14 @@ static void rtcp_receiver_reports(ssrc_q *out, struct ssrc_hash *hash) {
 
 // call must be locked in R
 // if a `ps` is locked, it must be passed as argument
-// ssrc_out may be locked
+// ssrc_out must not be locked
 void rtcp_send_report(struct call_media *media, struct ssrc_entry_call *ssrc_out,
 		const struct packet_stream *locked)
 {
 	// figure out where to send it
-	struct packet_stream *ps = media->streams.head->data;
+	struct packet_stream *ps = media->streams.head;
 	// crypto context is held separately
-	struct packet_stream *rtcp_ps = media->streams.head->next ? media->streams.head->next->data : ps;
+	struct packet_stream *rtcp_ps = IQUEUE_NEXT(&media->streams, ps) ?: ps;
 
 	if (MEDIA_ISSET(media, RTCP_MUX))
 		;
@@ -1608,6 +1664,11 @@ void rtcp_send_report(struct call_media *media, struct ssrc_entry_call *ssrc_out
 			atomic64_get(&ssrc_out->stats->bytes),
 			&rrs, &srrs, media);
 
+	// mirror generated RTCP to Homer (plaintext, before SRTCP) if configured
+	rtcp_homer_generated(media->call, (struct sender_report_packet *) sr->str,
+			&ssr, &srrs, media, ssrc_out->h.ssrc,
+			&ps->selected_sfd->socket.local, &ps->endpoint);
+
 	// handle crypto
 
 	str rtcp_packet = STR_GS(sr);
@@ -1620,7 +1681,7 @@ void rtcp_send_report(struct call_media *media, struct ssrc_entry_call *ssrc_out
 		rtcp_packet = STR_LEN(sr->str, sr->len - RTP_BUFFER_TAIL_ROOM);
 		str payload;
 		struct rtcp_packet *header = rtcp_payload(&payload, &rtcp_packet);
-		crypt_handler->out->rtcp_crypt(header, &rtcp_packet, &payload, ps, ssrc_out);
+		crypt_handler->out->rtcp_crypt(header, &rtcp_packet, &payload, rtcp_ps, ssrc_out);
 	}
 
 	socket_sendto(&ps->selected_sfd->socket, rtcp_packet.s, rtcp_packet.len, &ps->endpoint);

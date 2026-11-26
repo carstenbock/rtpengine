@@ -53,6 +53,7 @@ static void __agent_schedule(struct ice_agent *ag, int64_t);
 static void __agent_schedule_abs(struct ice_agent *ag, int64_t tv);
 static void __agent_deschedule(struct ice_agent *ag);
 static void __ice_agent_free_components(struct ice_agent *ag);
+static void __ice_pairings(struct ice_agent *ag);
 static void __agent_shutdown(struct ice_agent *ag);
 static void ice_agents_timer_run(void *);
 
@@ -294,10 +295,12 @@ static struct ice_candidate_pair *__pair_candidate(stream_fd *sfd, struct ice_ag
 	t_hash_table_insert(ag->pair_hash, pair, pair);
 	rtpe_g_tree_insert_coll(ag->all_pairs, pair, pair, __tree_coll_callback);
 
-	ilogs(ice, LOG_DEBUG, "Created candidate pair "PAIR_FORMAT" between %s and %s%s%s, type %s", PAIR_FMT(pair),
+	ilogs(ice, LOG_DEBUG, "Created candidate pair " PAIR_FORMAT
+				" between %s and %s%s%s, type %s prio %lu/%" PRIu64, PAIR_FMT(pair),
 			sockaddr_print_buf(&sfd->socket.local.address),
 			FMT_M(endpoint_print_buf(&cand->endpoint)),
-			ice_candidate_type_str(cand->type));
+			ice_candidate_type_str(cand->type),
+			cand->priority, pair->pair_priority);
 
 	return pair;
 }
@@ -356,7 +359,7 @@ TYPED_GHASHTABLE_IMPL(foundation_ht, __found_hash, __found_equal, NULL, NULL)
 TYPED_GHASHTABLE_IMPL(priority_ht, g_direct_hash, g_direct_equal, NULL, NULL)
 TYPED_GHASHTABLE_IMPL(transaction_ht, __trans_hash, __trans_equal, NULL, NULL)
 
-static void __ice_agent_initialize(struct ice_agent *ag) {
+static void __ice_agent_initialize(struct ice_agent *ag, bool generate_credentials) {
 	struct call_media *media = ag->media;
 	call_t *call = ag->call;
 
@@ -375,8 +378,10 @@ static void __ice_agent_initialize(struct ice_agent *ag) {
 	ag->succeeded_pairs = g_tree_new(__pair_prio_cmp);
 	ag->all_pairs = g_tree_new(__pair_prio_cmp);
 
-	create_random_ice_string(call, &ag->ufrag[1], 8);
-	create_random_ice_string(call, &ag->pwd[1], 26);
+	if (generate_credentials) {
+		create_random_ice_string(call, &ag->ufrag[1], 8);
+		create_random_ice_string(call, &ag->pwd[1], 26);
+	}
 
 	atomic64_set_na(&ag->last_activity, rtpe_now);
 }
@@ -392,7 +397,7 @@ static struct ice_agent *__ice_agent_new(struct call_media *media) {
 	ag->media = media;
 	mutex_init(&ag->lock);
 
-	__ice_agent_initialize(ag);
+	__ice_agent_initialize(ag, true);
 
 	return ag;
 }
@@ -414,14 +419,40 @@ static unsigned int __copy_cand(call_t *call, struct ice_candidate *dst, const s
 	return eq ? 0 : 1;
 }
 
-static void __ice_reset(struct ice_agent *ag) {
+// generate_credentials = new local credentials; not wanted for a rollback,
+// which installs the ones the committed exchange agreed
+static void __ice_reset(struct ice_agent *ag, bool generate_credentials) {
 	__agent_deschedule(ag);
 	AGENT_CLEAR3(ag, COMPLETED, NOMINATING, USABLE);
 	__ice_agent_free_components(ag);
 	ZERO(ag->active_components);
 	ag->start_nominating = 0;
 	ag->tt_obj.last_run = 0;
-	__ice_agent_initialize(ag);
+	__ice_agent_initialize(ag, generate_credentials);
+}
+
+/* called with the call lock held in W, hence agent doesn't need to be locked */
+void ice_rollback(struct ice_agent *ag, const str ufrag[2], const str pwd[2],
+		const candidate_q *candidates)
+{
+	if (!ag)
+		return;
+
+	__ice_reset(ag, false);
+	memcpy(ag->ufrag, ufrag, sizeof(ag->ufrag));
+	memcpy(ag->pwd, pwd, sizeof(ag->pwd));
+
+	for (auto_iter(l, candidates->head); l; l = l->next) {
+		struct ice_candidate *copy = g_new(__typeof(*copy), 1);
+		*copy = *(struct ice_candidate *) l->data;
+		t_hash_table_insert(ag->candidate_hash, copy, copy);
+		t_hash_table_insert(ag->cand_prio_hash, GUINT_TO_POINTER(copy->priority), copy);
+		t_hash_table_insert(ag->foundation_hash, copy, copy);
+		t_queue_push_tail(&ag->remote_candidates, copy);
+		ag->active_components = MAX(ag->active_components, copy->component_id);
+	}
+	__ice_pairings(ag);
+	ice_start(ag);
 }
 
 /* if the other side did a restart */
@@ -432,7 +463,7 @@ static void __ice_restart(struct ice_agent *ag) {
 	ag->pwd[0] = STR_NULL;
 	ag->ufrag[1] = STR_NULL;
 	ag->pwd[1] = STR_NULL;
-	__ice_reset(ag);
+	__ice_reset(ag, true);
 }
 
 /* if we're doing a restart */
@@ -441,7 +472,7 @@ void ice_restart(struct ice_agent *ag) {
 
 	ag->ufrag[1] = STR_NULL;
 	ag->pwd[1] = STR_NULL;
-	__ice_reset(ag);
+	__ice_reset(ag, true);
 }
 
 /* called with the call lock held in W, hence agent doesn't need to be locked */
@@ -450,7 +481,7 @@ void ice_update(struct ice_agent *ag, struct stream_params *sp, bool allow_reset
 	struct call_media *media;
 	call_t *call;
 	unsigned int comps;
-	struct packet_stream *components[MAX_COMPONENTS], *ps;
+	struct packet_stream *components[MAX_COMPONENTS];
 	candidate_q *candidates;
 
 	if (!ag)
@@ -486,8 +517,11 @@ void ice_update(struct ice_agent *ag, struct stream_params *sp, bool allow_reset
 	/* get our component streams */
 	ZERO(components);
 	comps = 0;
-	for (__auto_type l = media->streams.head; l && comps < MAX_COMPONENTS; l = l->next)
-		components[comps++] = l->data;
+	IQUEUE_FOREACH(&media->streams, ps) {
+		if (comps >= MAX_COMPONENTS)
+			break;
+		components[comps++] = ps;
+	}
 	if (comps == 2 && (MEDIA_ISSET(media, RTCP_MUX) || !proto_is_rtp(media->protocol)))
 		components[1] = NULL;
 
@@ -503,7 +537,7 @@ void ice_update(struct ice_agent *ag, struct stream_params *sp, bool allow_reset
 		/* skip invalid */
 		if (!cand->component_id || cand->component_id > G_N_ELEMENTS(components))
 			continue;
-		ps = components[cand->component_id - 1];
+		__auto_type ps = components[cand->component_id - 1];
 
 		if (ps) /* only count active components */
 			comps = MAX(comps, cand->component_id);
@@ -577,8 +611,11 @@ static void __ice_pairings(struct ice_agent *ag) {
 	struct packet_stream *components[MAX_COMPONENTS] = {0};
 	unsigned int comps = 0;
 
-	for (__auto_type l = media->streams.head; l && comps < MAX_COMPONENTS; l = l->next)
-		components[comps++] = l->data;
+	IQUEUE_FOREACH(&media->streams, ps) {
+		if (comps >= MAX_COMPONENTS)
+			break;
+		components[comps++] = ps;
+	}
 	if (comps == 2 && (MEDIA_ISSET(media, RTCP_MUX) || !proto_is_rtp(media->protocol)))
 		components[1] = NULL;
 
@@ -758,6 +795,9 @@ static void __do_ice_check(struct ice_candidate_pair *pair) {
 		return;
 
 	if (!ag->pwd[0].s)
+		return;
+
+	if (!sfd->socket.family)
 		return;
 
 	prio = ice_priority(ICT_PRFLX, pair->local_intf->unique_id,
@@ -1181,7 +1221,6 @@ found:
 static int __check_valid(struct ice_agent *ag) {
 	struct call_media *media;
 	struct packet_stream *ps;
-	packet_stream_list *l;
 	candidate_pair_list *k;
 	candidate_pair_q all_compos;
 	struct ice_candidate_pair *pair;
@@ -1217,8 +1256,9 @@ static int __check_valid(struct ice_agent *ag) {
 		AGENT_SET(ag, USABLE);
 	}
 
-	for (l = media->streams.head, k = all_compos.head; l && k; l = l->next, k = k->next) {
-		ps = l->data;
+	for (ps = media->streams.head, k = all_compos.head; ps && k;
+			ps = IQUEUE_NEXT(&media->streams, ps), k = k->next)
+	{
 		pair = k->data;
 
 		LOCK(&ps->lock);
@@ -1237,6 +1277,7 @@ static int __check_valid(struct ice_agent *ag) {
 			if (sfd->local_intf != pair->local_intf)
 				continue;
 			ps->selected_sfd = sfd;
+			sfd->confirmed = true;
 			if (ps->component == 1)
 				ilogs(ice, LOG_INFO, "ICE negotiated: local interface %s",
 						sockaddr_print_buf(&pair->local_intf->spec->local_address.addr));
@@ -1269,9 +1310,10 @@ int ice_request(stream_fd *sfd, const endpoint_t *src,
 	struct ice_candidate_pair *pair;
 	int ret;
 
-	ilogs(ice, LOG_DEBUG, "Received ICE/STUN request from %s on %s",
-			endpoint_print_buf(src),
-			endpoint_print_buf(&sfd->socket.local));
+	ilogs(ice, LOG_DEBUG, "Received ICE/STUN request from %s%s%s on %s (prio %" PRIu32 ")",
+			FMT_M(endpoint_print_buf(src)),
+			endpoint_print_buf(&sfd->socket.local),
+			attrs->priority);
 
 	ag = media->ice_agent;
 	if (!ag)

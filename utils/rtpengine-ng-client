@@ -54,12 +54,15 @@ my @flags = qw(
 	block-short
 	recording-vsc
 	block-egress
+	stop-on-ingress
 	directional
 	allow-no-codec-media
 	bidirectional
 	mix
 	unsubscribe
 	strip-extmap
+	fatal
+	fast
 );
 
 my @string_opts = qw(
@@ -73,7 +76,6 @@ my @string_opts = qw(
 	address-family
 	DTLS
 	via-branch
-	media-address
 	xmlrpc-callback
 	metadata
 	address
@@ -133,6 +135,7 @@ my @string_arr_opts = qw(
 	received-from
 	from-tags
 	frequencies
+	bundle
 );
 
 my @codec_opts = qw(

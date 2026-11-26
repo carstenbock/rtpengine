@@ -7,7 +7,7 @@
 #include "socket.h"
 #include "auxlib.h"
 #include "types.h"
-#include "arena.h"
+#include "memory_arena.h"
 
 enum xmlrpc_format {
 	XF_SEMS = 0,
@@ -55,11 +55,16 @@ enum endpoint_learning {
 	X(redis_allowed_errors) \
 	X(redis_cmd_timeout) \
 	X(redis_connect_timeout) \
+	X(redis_reconnect_pause) \
+	X(redis_reconnect_slow) \
 	X(redis_delete_async) \
 	X(redis_delete_async_interval) \
 	X(redis_tcp_keepalive_time) \
 	X(redis_tcp_keepalive_intvl) \
 	X(redis_tcp_keepalive_probes) \
+	X(redis_sentinel_interval) \
+	X(redis_resync_delete_window) \
+	X(redis_resync_delete_max) \
 	X(num_threads) \
 	X(media_num_threads) \
 	X(codec_num_threads) \
@@ -125,6 +130,7 @@ enum endpoint_learning {
 	X(no_redis_required) \
 	X(active_switchover) \
 	X(rec_egress) \
+	X(rec_both) \
 	X(xtables) \
 	X(nftables_append) \
 	X(log_keys) \
@@ -136,11 +142,17 @@ enum endpoint_learning {
 	X(player_cache) \
 	X(poller_per_thread) \
 	X(redis_resolve_on_reconnect) \
+	X(redis_repair_writes) \
+	X(redis_resync_on_master_change) \
+	X(redis_via_sentinel) \
+	X(redis_write_via_sentinel) \
+	X(redis_subscribe_via_sentinel) \
 	X(measure_rtp) \
 	X(amr_cn_dtx) \
 	X(evs_cn_dtx) \
 	X(evs_allow_dsp_transcode) \
 	X(moh_prevent_double_hold) \
+	X(lightweight) \
 
 #define RTPE_CONFIG_CHARP_PARAMS \
 	X(b2b_url) \
@@ -150,6 +162,11 @@ enum endpoint_learning {
 	X(redis_hostname) \
 	X(redis_write_hostname) \
 	X(redis_subscribe_hostname) \
+	X(redis_cafile) \
+	X(redis_capath) \
+	X(redis_certfile) \
+	X(redis_keyfile) \
+	X(redis_tls_server_name) \
 	X(moh_attr_name) \
 	X(spooldir) \
 	X(rec_method) \
@@ -223,7 +240,8 @@ enum endpoint_learning {
 	X(dtls_signature) \
 	X(use_audio_player) \
 	X(mqtt_publish_scope) \
-	X(mos)
+	X(mos) \
+	X(ssrc_reporting) \
 
 struct rtpengine_config {
 	rwlock_t		keyspaces_lock;
@@ -306,6 +324,12 @@ RTPE_CONFIG_CHARPP_PARAMS
 		MOS_CQ = 0,
 		MOS_LQ,
 	}			mos;
+	enum {
+		SRP_FULL = 0x0, // none disabled
+		SRP_INLINE = 0x1, // global (0x1) disabled - shall become the default in a future version
+		SRP_GLOBAL = 0x2, // inline (0x2) disabled
+		SRP_NONE = 0x3, // both disabled
+	}			ssrc_reporting;
 };
 
 

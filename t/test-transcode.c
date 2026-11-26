@@ -65,7 +65,7 @@ static void __cleanup(void) {
 	t_queue_clear_full(&flags.codec_accept, str_free);
 	t_queue_clear_full(&flags.codec_consume, str_free);
 	t_queue_clear_full(&flags.codec_mask, str_free);
-	t_queue_clear(&call.monologues);
+	i_queue_init(&call.monologues);
 
 	codec_store_cleanup(&rtp_types_sp.codecs);
 	memset(&flags, 0, sizeof(flags));
@@ -99,14 +99,14 @@ static void __start(const char *file, int line) {
 	obj_hold(&call);
 	call.tags = str_ml_ht_new();
 	call.callid = STR("test-call");
-	bencode_buffer_init(&call.buffer);
+	arena_init(&call.buffer, g_malloc, g_free);
 	call_memory_arena_set(&call);
-	ml_A = __monologue_create(&call);
-	ml_B = __monologue_create(&call);
+	ml_A = __monologue_create(&call, &call.callid);
+	ml_B = __monologue_create(&call, &call.callid);
 	media_A = call_media_new(&call); // originator
 	media_B = call_media_new(&call); // output destination
-	t_queue_push_tail(&media_A->streams, ps_new(media_A));
-	t_queue_push_tail(&media_B->streams, ps_new(media_B));
+	i_queue_push_tail(&media_A->streams, ps_new(media_A));
+	i_queue_push_tail(&media_B->streams, ps_new(media_B));
 	ml_A->tag = STR("tag_A");
 	ml_A->label = STR("label_A");
 	media_A->monologue = ml_A;
@@ -119,6 +119,7 @@ static void __start(const char *file, int line) {
 }
 
 #define transcode(codec) t_queue_push_tail(&flags.codec_transcode, sdup(#codec))
+#define transcode_s(s) t_queue_push_tail(&flags.codec_transcode, sdup(s))
 #define c_accept(codec) t_queue_push_tail(&flags.codec_accept, sdup(#codec))
 #define c_consume(codec) t_queue_push_tail(&flags.codec_consume, sdup(#codec))
 #define c_mask(codec) t_queue_push_tail(&flags.codec_mask, sdup(#codec))
@@ -166,7 +167,7 @@ static void __sdp_pt_fmt(int num, str codec, int clockrate, int channels, str fu
 		.channels = channels,
 		.format_parameters = *fmtdup,
 		.codec_opts = STR_NULL,
-		.rtcp_fb = G_QUEUE_INIT,
+		.rtcp_fb = TYPED_GQUEUE_INIT,
 		.ptime = 0,
 		.bitrate = 0,
 		.codec_def = NULL,
@@ -211,7 +212,7 @@ static void __expect(const char *file, int line, rtp_pt_q *dumper, const char *c
 	g_string_free(s, TRUE);
 }
 
-#ifdef WITH_AMR_TESTS
+#if defined(WITH_AMR_TESTS) || defined(HAVE_CODEC2)
 #define check_encoder(side, otherside, in_pt, out_pt, out_bitrate) \
 	__check_encoder(__FILE__, __LINE__, media_ ## side, media_ ## otherside, in_pt, out_pt, out_bitrate)
 
@@ -271,12 +272,10 @@ static void __packet_seq_ts(const char *file, int line, struct call_media *media
 		.media_out = other_media,
 		.ssrc_in = get_ssrc(ssrc, &media->ssrc_hash_in),
 		.sfd = &sfd,
-		.sink = { .sink = other_media->streams.head->data },
+		.sink = { .sink = other_media->streams.head },
 	};
-	determine_sink_handler(media->streams.head->data, &mp.sink);
-	// from __stream_ssrc()
-	if (!MEDIA_ISSET(media, TRANSCODING))
-		mp.ssrc_in->ssrc_map_out = ntohl(ssrc);
+	determine_sink_handler(media->streams.head, &mp.sink);
+	mp.ssrc_in->ssrc_map_out = ntohl(ssrc);
 	mp.ssrc_out = get_ssrc(mp.ssrc_in->ssrc_map_out, &other_media->ssrc_hash_out);
 	payload_tracker_add(&mp.ssrc_in->tracker, pt_in & 0x7f);
 
@@ -383,18 +382,16 @@ static void __packet_seq_ts(const char *file, int line, struct call_media *media
 static void end(void) {
 	g_hash_table_destroy(rtp_ts_ht);
 	g_hash_table_destroy(rtp_seq_ht);
-	t_queue_clear(&media_A->streams);
-	t_queue_clear(&media_B->streams);
-	call_media_free(&media_A);
-	call_media_free(&media_B);
+	call_media_free(media_A);
+	call_media_free(media_B);
 	t_hash_table_destroy(call.tags);
-	t_queue_clear(&call.medias);
+	i_queue_init(&call.medias);
 	if (ml_A)
 		__monologue_free(ml_A);
 	if (ml_B)
 		__monologue_free(ml_B);
 	__cleanup();
-	bencode_buffer_free(&call.buffer);
+	arena_free(&call.buffer);
 	call_memory_arena_release();
 	printf("\n");
 }
@@ -433,6 +430,14 @@ static void dtmf(const char *s) {
 #define PCMU_silence "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
 #define G722_payload "\x23\x84\x20\x84\x20\x84\x04\x84\x04\x04\x84\x04\x84\x04\x84\x05\x85\x46\x87\x48\xc8\x48\x88\x48\xc8\x49\x8a\x4b\xcc\x4c\x8c\x4c\xcc\x4c\x8c\x4d\xce\x50\xcf\x51\x90\x50\xcf\x12\xd1\x52\xd2\x54\x91\x52\xd2\x54\x92\x54\xd3\x56\x93\xd6\x94\xd4\x93\xd7\xd5\x55\x94\x55\xd5\x55\xd4\x56\xd5\x17\xd7\x5a\x95\xd7\x97\xd9\xd4\x16\x58\x57\x98\xd5\xd7\x5b\x96\xda\xd6\x1b\x57\x5a\xd6\x1a\x57\x5b\x98\xd6\xd8\x56\x98\xd7\xd9\x5a\x95\xdb\xd6\x1c\x52\x5e\xd7\x5c\x93\xdf\x99\xd5\xd7\x5f\xd9\x14\x56\x7f\x92\xda\xd9\x5c\x92\xdd\xd7\x5d\x92\xff\xd6\x5a\x96\xdc\xd5\x18\x56\x7e\xd2\x5e\x96\xde\x94\xd8\xd8\x58\xd3\x79\x93\xfb\x90\xdc\xd6\x5b\xdd\x58\x96\xff"
 #define AMR_WB_payload "\xf0\x1c\xf3\x06\x08\x10\x77\x32\x23\x20\xd3\x50\x62\x12\xc7\x7c\xe2\xea\x84\x0e\x6e\xf4\x4d\xe4\x7f\xc9\x4c\xcc\x58\x5d\xed\xcc\x5d\x7c\x6c\x14\x7d\xc0" // octet aligned
+#ifdef HAVE_CODEC2
+// Codec 2 frames: only the sizes are checked, as the encoded bits depend on the libcodec2 version
+#define CODEC2_3200_payload "\x8c\x25\x13\x6a\x9d\x4e\x22\x07" // 64 bits per 20 ms
+#define CODEC2_2400_payload "\x8c\x25\x13\x6a\x9d\x4e" // 48 bits per 20 ms
+#define CODEC2_1600_payload "\x8c\x25\x13\x6a\x9d\x4e\x22\x07" // 64 bits per 40 ms
+#define CODEC2_1300_payload "\x8c\x25\x13\x6a\x9d\x4e\x20" // 52 bits per 40 ms
+#define CODEC2_450_payload "\x8c\x25\x13" // 18 bits per 40 ms
+#endif
 #define AMR_WB_payload_noe "\xf1\xfc\xc1\x82\x04\x1d\xcc\x88\xc8\x34\xd4\x18\x84\xb1\xdf\x38\xba\xa1\x03\x9b\xbd\x13\x79\x1f\xf2\x53\x33\x16\x17\x7b\x73\x17\x5f\x1b\x05\x1f\x70" // bandwidth efficient
 
 int main(void) {
@@ -621,6 +626,49 @@ int main(void) {
 			packet_seq(A, 96, AMR_WB_payload_noe, 0, 0, -1, ""); // nothing due to resampling/decoding buffer
 			packet_seq_nf(A, 96, AMR_WB_payload_noe, 320, 1, 0, PCMU_payload);
 			end();
+
+			// forward AMR-WB, answer without fmtp (missing = defaults = octet-align=0)
+			// offer has octet-align=0, answer omits fmtp -> should match
+			start();
+			sdp_pt(0, PCMU, 8000);
+			transcode_s("AMR-WB/16000/1///octet-align=0");
+			offer();
+			expect(A, "0/PCMU/8000");
+			expect(B, "0/PCMU/8000 96/AMR-WB/16000/octet-align=0");
+			sdp_pt(96, AMR-WB, 16000); // answer without fmtp
+			answer();
+			expect(A, "0/PCMU/8000");
+			expect(B, "96/AMR-WB/16000");
+			end();
+
+			// forward AMR-WB, answer without fmtp but offer has octet-align=1
+			// these are incompatible
+			start();
+			sdp_pt(0, PCMU, 8000);
+			transcode(AMR-WB);
+			offer();
+			expect(A, "0/PCMU/8000");
+			expect(B, "0/PCMU/8000 96/AMR-WB/16000/octet-align=1;mode-change-capability=2");
+			sdp_pt(0, PCMU, 8000);
+			sdp_pt(96, AMR-WB, 16000); // answer with PCMU + AMR-WB (no fmtp implies octet-align=0)
+			answer();
+			// AMR-WB should be rejected as incompatible (octet-align=0 != octet-align=1), only PCMU remains
+			expect(A, "0/PCMU/8000");
+			expect(B, "0/PCMU/8000");
+			end();
+
+			// forward AMR-WB, answer with matching octet-align=1
+			start();
+			sdp_pt(0, PCMU, 8000);
+			transcode(AMR-WB);
+			offer();
+			expect(A, "0/PCMU/8000");
+			expect(B, "0/PCMU/8000 96/AMR-WB/16000/octet-align=1;mode-change-capability=2");
+			sdp_pt_fmt(96, AMR-WB, 16000, "octet-align=1");
+			answer();
+			expect(A, "0/PCMU/8000");
+			expect(B, "96/AMR-WB/16000/octet-align=1");
+			end();
 		}
 	}
 
@@ -721,6 +769,100 @@ int main(void) {
 			check_encoder(B, A, 0, 96, 7400);
 			end();
 		}
+	}
+#endif
+
+#ifdef HAVE_CODEC2
+	{
+		str codec_name = STR_CONST("codec2");
+		codec_def_t *def = codec_find(&codec_name, MT_AUDIO);
+		assert(def);
+		// built with libcodec2, so both directions must be supported
+		assert(def->support_encoding && def->support_decoding);
+
+		// forward Codec 2, default mode 2400: one 6-byte frame per 20 ms
+		start();
+		sdp_pt(0, PCMU, 8000);
+		transcode(codec2);
+		offer();
+		expect(A, "0/PCMU/8000");
+		expect(B, "0/PCMU/8000 96/codec2/8000");
+		sdp_pt(96, codec2, 8000);
+		answer();
+		expect(A, "0/PCMU/8000");
+		expect(B, "96/codec2/8000");
+		packet_seq_nf(A, 0, PCMU_payload, 0, 0, 96, CODEC2_2400_payload);
+		packet_seq_nf(A, 0, PCMU_payload, 160, 1, 96, CODEC2_2400_payload);
+		packet_seq_nf(B, 96, CODEC2_2400_payload, 0, 0, 0, PCMU_payload);
+		packet_seq_nf(B, 96, CODEC2_2400_payload, 160, 1, 0, PCMU_payload);
+		check_encoder(A, B, 0, 96, 2400);
+		end();
+
+		// reverse Codec 2, mode 3200: one 8-byte frame per 20 ms
+		start();
+		sdp_pt_fmt(96, codec2, 8000, "mode=3200");
+		transcode(PCMU);
+		offer();
+		expect(A, "96/codec2/8000/mode=3200");
+		expect(B, "96/codec2/8000/mode=3200 0/PCMU/8000");
+		sdp_pt(0, PCMU, 8000);
+		answer();
+		expect(A, "96/codec2/8000/mode=3200");
+		expect(B, "0/PCMU/8000");
+		packet_seq_nf(B, 0, PCMU_payload, 0, 0, 96, CODEC2_3200_payload);
+		packet_seq_nf(B, 0, PCMU_payload, 160, 1, 96, CODEC2_3200_payload);
+		packet_seq_nf(A, 96, CODEC2_3200_payload, 0, 0, 0, PCMU_payload);
+		packet_seq_nf(A, 96, CODEC2_3200_payload, 160, 1, 0, PCMU_payload);
+		check_encoder(B, A, 0, 96, 3200);
+		end();
+
+		// forward Codec 2, mode 1300 selected through the bit rate: 40 ms frames,
+		// so two 20 ms PCMU packets make one 7-byte Codec 2 packet
+		start();
+		sdp_pt(0, PCMU, 8000);
+		transcode_s("codec2/8000/1/1300");
+		offer();
+		expect(A, "0/PCMU/8000");
+		expect(B, "0/PCMU/8000 96/codec2/8000/mode=1300");
+		sdp_pt_fmt(96, codec2, 8000, "mode=1300");
+		answer();
+		expect(A, "0/PCMU/8000");
+		expect(B, "96/codec2/8000/mode=1300");
+		packet_seq(A, 0, PCMU_payload, 0, 0, -1, ""); // nothing: half a frame
+		packet_seq_nf(A, 0, PCMU_payload, 160, 1, 96, CODEC2_1300_payload);
+		packet_seq(A, 0, PCMU_payload, 320, 2, -1, "");
+		packet_seq_nf(A, 0, PCMU_payload, 480, 3, 96, CODEC2_1300_payload);
+		check_encoder(A, B, 0, 96, 1300);
+		end();
+
+		// same mode on both sides: plain passthrough
+		start();
+		sdp_pt_fmt(96, codec2, 8000, "mode=1600");
+		transcode(PCMU);
+		offer();
+		expect(A, "96/codec2/8000/mode=1600");
+		expect(B, "96/codec2/8000/mode=1600 0/PCMU/8000");
+		sdp_pt_fmt(96, codec2, 8000, "mode=1600");
+		answer();
+		expect(A, "96/codec2/8000/mode=1600");
+		expect(B, "96/codec2/8000/mode=1600");
+		packet(A, 96, CODEC2_1600_payload, 96, CODEC2_1600_payload);
+		packet(B, 96, CODEC2_1600_payload, 96, CODEC2_1600_payload);
+		end();
+
+		// a mode we can't transcode is still passed through unchanged
+		start();
+		sdp_pt_fmt(96, codec2, 8000, "mode=450");
+		offer();
+		expect(A, "96/codec2/8000/mode=450");
+		expect(B, "96/codec2/8000/mode=450");
+		sdp_pt_fmt(96, codec2, 8000, "mode=450");
+		answer();
+		expect(A, "96/codec2/8000/mode=450");
+		expect(B, "96/codec2/8000/mode=450");
+		packet(A, 96, CODEC2_450_payload, 96, CODEC2_450_payload);
+		packet(B, 96, CODEC2_450_payload, 96, CODEC2_450_payload);
+		end();
 	}
 #endif
 
@@ -1182,7 +1324,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1202,7 +1344,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(3, GSM, 8000);
 	sdp_pt(101, telephone-event, 8000);
@@ -1228,7 +1370,7 @@ int main(void) {
 	c_consume(PCMU);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1248,7 +1390,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1268,7 +1410,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(3, GSM, 8000);
 	sdp_pt(101, telephone-event, 8000);
@@ -1288,7 +1430,7 @@ int main(void) {
 	c_accept(PCMU);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1308,7 +1450,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 0/PCMU/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1328,7 +1470,7 @@ int main(void) {
 	transcode(GSM);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 0/PCMU/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 3/GSM/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(3, GSM, 8000);
 	sdp_pt(101, telephone-event, 8000);
@@ -1348,7 +1490,7 @@ int main(void) {
 	c_accept(G722);
 	offer();
 	expect(A, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
-	expect(B, "9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000");
+	expect(B, "104/SILK/16000 9/G722/8000 0/PCMU/8000 8/PCMA/8000 101/telephone-event/8000 13/CN/8000 118/CN/16000");
 	sdp_pt(8, PCMA, 8000);
 	sdp_pt(101, telephone-event, 8000);
 	answer();
@@ -1746,6 +1888,45 @@ int main(void) {
 	expect(B, "8/PCMA/8000");
 	end();
 
+	start();
+	sdp_pt_s(96, dummy, 48000);
+	sdp_pt(8, PCMA, 8000);
+	transcode(PCMU);
+	offer();
+	expect(A, "96/dummy/48000/2 8/PCMA/8000");
+	expect(B, "96/dummy/48000/2 8/PCMA/8000 0/PCMU/8000");
+	sdp_pt(8, PCMA, 8000);
+	answer();
+	expect(A, "8/PCMA/8000");
+	expect(B, "8/PCMA/8000");
+	end();
+
+	start();
+	sdp_pt_s(96, dummy, 48000);
+	sdp_pt(8, PCMA, 8000);
+	transcode(PCMU);
+	offer();
+	expect(A, "96/dummy/48000/2 8/PCMA/8000");
+	expect(B, "96/dummy/48000/2 8/PCMA/8000 0/PCMU/8000");
+	sdp_pt(0, PCMU, 8000);
+	answer();
+	expect(A, "8/PCMA/8000");
+	expect(B, "0/PCMU/8000");
+	end();
+
+	start();
+	sdp_pt_s(96, dummy, 48000);
+	sdp_pt(8, PCMA, 8000);
+	transcode(PCMU);
+	offer();
+	expect(A, "96/dummy/48000/2 8/PCMA/8000");
+	expect(B, "96/dummy/48000/2 8/PCMA/8000 0/PCMU/8000");
+	sdp_pt_s(96, dummy, 48000);
+	answer();
+	expect(A, "96/dummy/48000/2");
+	expect(B, "96/dummy/48000/2");
+	end();
+
 	statistics_free();
 	bufferpool_destroy(media_bufferpool);
 	bufferpool_destroy(shm_bufferpool);
@@ -1753,8 +1934,4 @@ int main(void) {
 	bufferpool_cleanup();
 
 	return 0;
-}
-
-int get_local_log_level(unsigned int u) {
-	return 7;
 }

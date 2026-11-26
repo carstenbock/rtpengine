@@ -93,6 +93,48 @@ async def testOJanus(self, msg, conn_num=0):
     await self._ws[conn_num].send(json.dumps(msg))
 
 
+class TestHTTPDisconnectStress(unittest.TestCase):
+    """Exercise the worker/service-lock cycle reported in issue #2197."""
+
+    def testAbortStormDoesNotBlockServiceThread(self):
+        import concurrent.futures
+        import http.client
+        import struct
+        import time
+
+        for _ in range(300):
+            try:
+                with socket.create_connection(("127.0.0.1", 9191), timeout=3):
+                    break
+            except (FileNotFoundError, ConnectionRefusedError):
+                time.sleep(0.1)
+
+        def abort_metrics():
+            try:
+                with socket.create_connection(("127.0.0.1", 9191), timeout=3) as sock:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                    struct.pack("ii", 1, 0))
+                    sock.sendall(b"GET /metrics HTTP/1.1\r\n"
+                                 b"Host: localhost\r\n"
+                                 b"Connection: close\r\n\r\n")
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                pass
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+            for _ in range(12):
+                list(pool.map(lambda _: abort_metrics(), range(32)))
+                # Failure mode: the LWS service thread waits on a queued
+                # worker while all pool workers wait for its service lock.
+                conn = http.client.HTTPConnection("127.0.0.1", 9191, timeout=5)
+                try:
+                    conn.request("GET", "/ping", headers={"Connection": "close"})
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"pong\n")
+                finally:
+                    conn.close()
+
+
 class TestWSEcho(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -668,10 +710,13 @@ class TestVideoroom(unittest.TestCase):
                 "o=x \\d+ \\d+ IN IP4 203.0.113.1\r\n"
                 "s=foobar\r\n"
                 "t=0 0\r\n"
+                "a=group:BUNDLE 1\r\n"
                 "m=audio \\d+ UDP/TLS/RTP/SAVPF 8\r\n"
                 "c=IN IP4 203.0.113.1\r\n"
                 "a=mid:1\r\n"
                 "a=rtpmap:8 PCMA/8000\r\n"
+                "a=extmap-allow-mixed\r\n"
+                "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
                 "a=sendonly\r\n"
                 "a=rtcp-mux\r\n"
                 "a=setup:actpass\r\n"
@@ -959,10 +1004,13 @@ class TestVideoroom(unittest.TestCase):
                 "o=x \\d+ \\d+ IN IP4 203.0.113.1\r\n"
                 "s=foobar\r\n"
                 "t=0 0\r\n"
+                "a=group:BUNDLE 1\r\n"
                 "m=audio \\d+ UDP/TLS/RTP/SAVPF 8\r\n"
                 "c=IN IP4 203.0.113.1\r\n"
                 "a=mid:1\r\n"
                 "a=rtpmap:8 PCMA/8000\r\n"
+                "a=extmap-allow-mixed\r\n"
+                "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
                 "a=sendonly\r\n"
                 "a=rtcp-mux\r\n"
                 "a=setup:actpass\r\n"
@@ -1832,6 +1880,7 @@ class TestVideoroom(unittest.TestCase):
                 "o=- \\d+ \\d+ IN IP4 203.0.113.1\r\n"
                 "s=-\r\n"
                 "t=0 0\r\n"
+                "a=group:BUNDLE 1 2\r\n"
                 "a=msid-semantic: WMS hJifdaJwqEqHxSG0pVbs1DrLAwiHqz7fKlqC\r\n"
                 "m=audio \\d+ UDP/TLS/RTP/SAVPF 111 110\r\n"
                 "c=IN IP4 203.0.113.1\r\n"
@@ -2110,10 +2159,13 @@ class TestVideoroom(unittest.TestCase):
                 "o=x \\d+ \\d+ IN IP4 203.0.113.1\r\n"
                 "s=foobar\r\n"
                 "t=0 0\r\n"
+                "a=group:BUNDLE 1\r\n"
                 "m=audio \\d+ UDP/TLS/RTP/SAVPF 8\r\n"
                 "c=IN IP4 203.0.113.1\r\n"
                 "a=mid:1\r\n"
                 "a=rtpmap:8 PCMA/8000\r\n"
+                "a=extmap-allow-mixed\r\n"
+                "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid\r\n"
                 "a=sendonly\r\n"
                 "a=rtcp-mux\r\n"
                 "a=setup:actpass\r\n"
@@ -3599,6 +3651,7 @@ if __name__ == "__main__":
                 "7",
                 "-E",
                 "--listen-http=127.0.0.1:9191",
+                "--http-threads=2",
                 "--janus-secret=dfgdfgdvgLyATjHPvckg",
                 "--delete-delay=0",
             ],

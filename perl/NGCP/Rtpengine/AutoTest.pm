@@ -11,6 +11,8 @@ use Time::HiRes;
 use POSIX ":sys_wait_h";
 use IO::Socket;
 use Exporter;
+use Bencode;
+use NGCP::Rtpengine;
 use Socket qw,inet_ntop,;
 
 
@@ -23,12 +25,17 @@ our $port;
 BEGIN {
 	require Exporter;
 	@ISA = qw(Exporter);
-	our @EXPORT = qw(autotest_start new_call new_call_nc offer answer ft tt cid snd srtp_snd rtp rcv srtp_rcv rcv_no rcv_maybe
+	our @EXPORT = qw(autotest_start new_call new_call_nc offer answer ft tt cid snd snd_no srtp_snd rtp rcv srtp_rcv rcv_no rcv_maybe
 		srtp_dec escape rtpm rtpmre reverse_tags new_ft new_tt crlf sdp_split rtpe_req offer_answer
 		autotest_init subscribe_request subscribe_answer publish create create_answer
-		use_json rtpe_raw_req);
+		use_json rtpe_raw_req last_resp rtpe_log rtpe_req_async srtcp_rcv);
 };
 
+
+my $last_response;
+sub last_resp {
+	return $last_response;
+}
 
 my $rtpe_stdout;
 my $rtpe_stderr;
@@ -78,7 +85,7 @@ sub autotest_init {
 		Time::HiRes::usleep(100000); # 100 ms x 300 = 30 sec
 
 		$tag_iter = 0;
-		$tag_suffix = '-' . rand();
+		$tag_suffix = '-' . $0 . '-' . rand();
 
 		my $ok = 0;
 		eval {
@@ -183,6 +190,7 @@ sub offer_answer {
 	$req->{'from-tag'} //= $ft;
 	$req->{sdp} = $sdp_in;
 	my $resp = rtpe_req($cmd, $name, $req);
+	$last_response = $resp;
 	return sdp_match($cmd, $name, $resp->{sdp}, $exp_sdp_out);
 }
 sub offer {
@@ -222,6 +230,10 @@ sub create_answer {
 sub snd {
 	my ($sock, $dest, $packet, $addr) = @_;
 	$sock->send($packet, 0, pack_sockaddr_in($dest, inet_aton($addr // '203.0.113.1'))) or die;
+}
+sub snd_no {
+	my ($sock, $dest, $packet, $addr) = @_;
+	ok(!$sock->send($packet, 0, pack_sockaddr_in($dest, inet_aton($addr // '203.0.113.1'))), "send to closed port fails");
 }
 sub srtp_snd {
 	my ($sock, $dest, $packet, $srtp_ctx, $addr) = @_;
@@ -268,7 +280,8 @@ sub rtp {
 	return pack('CCnNN a* a*', 0x80 | ($x ? 0x90 : 0x00), $pt, $seq, $ts, $ssrc, $x, $payload);
 }
 sub rcv {
-	my ($sock, $port, $match, $cb, $cb_arg) = @_;
+	my ($sock, $port, $match, $cb, $cb_arg, @caller) = @_;
+	@caller = caller unless @caller;
 	my $p = '';
 	local $SIG{ALRM} = sub { die("recv timed out"); };
 	alarm(1);
@@ -285,7 +298,7 @@ sub rcv {
 		print("rtp recv $pt $seq $ts $ssrc " . unpack('H*', $payload) . "\n");
 		print(unpack('H*', $p) . "\n");
 	}
-	like $p, $match, 'received packet matches';
+	like $p, $match, "received packet matches (@caller)";
 	my @matches = $p =~ $match;
 	for my $m (@matches) {
 		if (defined($m) && length($m) == 2) {
@@ -308,7 +321,7 @@ sub rcv {
 		die;
 	}
 	if ($port != -1) {
-		is($port, $rport, "receive port matches");
+		is($port, $rport, "receive port matches (@caller)");
 	}
 	elsif ($port == -1 && @matches) {
 		unshift(@matches, $rport, $raddr);
@@ -317,10 +330,11 @@ sub rcv {
 }
 sub rcv_no {
 	my ($sock) = @_;
+	my @caller = caller;
 	Time::HiRes::sleep(0.1);
 	my $p = '';
 	my $addr = $sock->recv($p, 65535, &MSG_DONTWAIT);
-	ok(! defined $addr, "no packet received");
+	ok(! defined $addr, "no packet received (@caller)");
 }
 sub rcv_maybe {
 	my ($sock) = @_;
@@ -331,7 +345,11 @@ sub rcv_maybe {
 }
 sub srtp_rcv {
 	my ($sock, $port, $match, $srtp_ctx) = @_;
-	return rcv($sock, $port, $match, \&srtp_dec, $srtp_ctx);
+	return rcv($sock, $port, $match, \&srtp_dec, $srtp_ctx, caller);
+}
+sub srtcp_rcv {
+	my ($sock, $port, $match, $srtcp_ctx) = @_;
+	return rcv($sock, $port, $match, \&srtcp_dec, $srtcp_ctx, caller);
 }
 sub srtp_dec {
 	my ($hdr_mark, $pt, $seq, $ts, $ssrc, $payload, $pack, $srtp_ctx) = @_;
@@ -342,6 +360,16 @@ sub srtp_dec {
 	my ($dec, $out_roc, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtp(@$srtp_ctx{qw(cs skey ssalt sauth roc)}, $pack);
 	$srtp_ctx->{roc} = $out_roc;
 	is $tag, substr($hmac, 0, length($tag)), 'SRTP auth tag matches';
+	return $dec;
+}
+sub srtcp_dec {
+	my ($hdr_mark, $pt, $seq, $ts, $ssrc, $payload, $pack, $srtp_ctx) = @_;
+	if (!$srtp_ctx->{c_skey}) {
+		my ($key, $salt) = NGCP::Rtpclient::SRTP::decode_inline_base64($srtp_ctx->{key}, $srtp_ctx->{cs});
+		@$srtp_ctx{qw(c_skey c_sauth c_ssalt)} = NGCP::Rtpclient::SRTP::gen_rtcp_session_keys($key, $salt);
+	}
+	my ($dec, $idx, $tag, $hmac) = NGCP::Rtpclient::SRTP::decrypt_rtcp(@$srtp_ctx{qw(cs c_skey c_ssalt c_sauth)}, $pack);
+	is $tag, substr($hmac, 0, length($tag)), 'SRTCP auth tag matches';
 	return $dec;
 }
 sub escape {
@@ -403,26 +431,65 @@ sub terminate {
 	die "error: $msg\n";
 }
 
+# what the daemon has logged so far (it runs with its log on stderr)
+sub rtpe_log {
+	open(my $fh, '<', $rtpe_stderr->filename) or die;
+	local $/;
+	my $log = <$fh>;
+	close($fh);
+	return $log;
+}
+
+# Sends a request on a second ng socket, without waiting for the reply (while
+# another request waits for its own); returns a function that waits for it.
+my $c_async;
+sub rtpe_req_async {
+	my ($req) = @_;
+	$c_async //= NGCP::Rtpengine->new($host // $ENV{RTPENGINE_HOST} // '127.0.0.1',
+		$port // $ENV{RTPENGINE_PORT} // 2223);
+	my $cookie = rand() . ' ';
+	$c_async->{socket}->send($cookie . Bencode::bencode($req), 0) or die $!;
+	return sub {
+		my $ret;
+		local $SIG{ALRM} = sub { die "no reply to the '$req->{command}' request\n" };
+		alarm(5);
+		$c_async->{socket}->recv($ret, 65535) or die $!;
+		alarm(0);
+		$ret =~ s/^\Q$cookie\E//s or die $ret;
+		return Bencode::bdecode($ret, 1);
+	};
+}
+
 sub use_json {
 	my $bool = shift;
 	$c->{json} = $bool;
 }
 
+sub shut_rtpe {
+	my ($cb) = @_;
+
+	return unless $rtpe_pid;
+
+	kill('INT', $rtpe_pid) or terminate("cannot interrupt rtpe");
+
+	$cb and $cb->();
+
+	# wait for daemon to terminate
+	my $status = -1;
+	for (1 .. 50) {
+		$status = waitpid($rtpe_pid, WNOHANG);
+		last if $status != 0;
+		Time::HiRes::usleep(100000); # 100 ms x 50 = 5 sec
+	}
+	kill('KILL', $rtpe_pid) if $status == 0;
+	$status == $rtpe_pid or terminate("cannot wait for process $rtpe_pid: $status: $!");
+	$? == 0 or terminate("process exited with $?");
+
+	undef $rtpe_pid;
+}
 
 END {
-	if ($rtpe_pid) {
-		kill('INT', $rtpe_pid) or terminate("cannot interrupt rtpe");
-		# wait for daemon to terminate
-		my $status = -1;
-		for (1 .. 50) {
-			$status = waitpid($rtpe_pid, WNOHANG);
-			last if $status != 0;
-			Time::HiRes::usleep(100000); # 100 ms x 50 = 5 sec
-		}
-		kill('KILL', $rtpe_pid) if $status == 0;
-		$status == $rtpe_pid or terminate("cannot wait for process $rtpe_pid: $status: $!");
-		$? == 0 or terminate("process exited with $?");
-	}
+	shut_rtpe();
 }
 
 

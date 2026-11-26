@@ -13,6 +13,7 @@
 #include "socket.h"
 #include "containers.h"
 #include "codec.h"
+#include "uring.h"
 
 #include "nft_rtpengine.h"
 #include "common_stats.h"
@@ -182,6 +183,7 @@ struct interface_stats_block *interface_sampled_rate_stats_get(struct interface_
 		struct local_intf *lif, int64_t *time_diff_us);
 
 struct local_intf {
+	IQUEUE_LINK			glob_link;
 	struct intf_spec		*spec;
 	struct intf_address		advertised_address;
 	unsigned int			unique_id; /* starting with 0 - serves as preference */
@@ -200,6 +202,7 @@ struct sfd_intf_list {
 };
 TYPED_GQUEUE(socket_intf_list, struct socket_intf_list) /* RO */
 TYPED_GQUEUE(sfd_intf_list, struct sfd_intf_list)
+typedef IQUEUE(struct local_intf, glob_link) all_local_intf_q;
 
 /**
  * stream_fd is an entry-point object for RTP packets handling,
@@ -244,6 +247,7 @@ struct stream_fd {
 	int				error_strikes;
 	int				active_read_events;
 	struct poller			*poller;
+	sendmsg_q			send_q;
 
 	unsigned int			users;
 
@@ -261,7 +265,7 @@ struct sink_attrs {
 	bool rtcp_only:1;
 	bool transcoding:1;
 	bool egress:1;
-	bool inject:1;
+	bool inject:1; // XXX convert this to some other flag to indicate implicit audio player
 };
 
 struct rtpext_printer {
@@ -308,6 +312,8 @@ struct media_packet {
 	struct call_media *media_out; // output media
 	struct sink_handler sink;
 	struct media_player_cache_entry *cache_entry;
+	bool recording_egress;
+	bool dtx; // processed by the DTX timer; retain the output encoder clock
 
 	struct rtp_header *rtp;
 	struct rtcp_packet *rtcp;
@@ -378,7 +384,7 @@ rtp_ext_handler rtp_extension_get_handler(const str *);
 extern struct rtp_extension media_rtp_ext_mid;
 
 
-extern local_intf_q all_local_interfaces; // read-only during runtime
+extern all_local_intf_q all_local_interfaces; // read-only during runtime
 
 extern __thread struct bufferpool *media_bufferpool;
 
@@ -396,6 +402,9 @@ const str *resolve_interface_from_peer_ip(const str *peer_ip);
 struct socket_port_link get_specific_port(unsigned int port,
 		struct intf_spec *spec, const str *label);
 
+__attribute__((nonnull(1, 4, 5)))
+bool get_specific_ports(socket_port_q *out, unsigned int num_ports, unsigned int port, struct local_intf *,
+		const str *label);
 __attribute__((nonnull(1, 3, 4)))
 bool get_consecutive_ports(socket_port_q *out, unsigned int num_ports, struct local_intf *,
 		const str *label);
@@ -427,7 +436,6 @@ INLINE void stream_fd_dec(stream_fd *sfd) {
 
 void free_sfd_intf_list(struct sfd_intf_list *il);
 void free_release_sfd_intf_list(struct sfd_intf_list *il);
-void free_socket_intf_list(struct socket_intf_list *il);
 
 void __unkernelize(struct packet_stream *, const char *);
 void unkernelize(struct packet_stream *, const char *);

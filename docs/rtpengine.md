@@ -447,6 +447,16 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     Suffix to be added to particular data fields in log files that are deemed
     sensitive and/or private information. Defaults to an empty string.
 
+- __\-\-lightweight__
+
+    Decrease use of memory arenas. This is mostly beneficial for use cases
+    involving long-running calls which see a lot of session updates, and
+    results in a smaller memory footprint, at the expense of higher CPU usage
+    due to heavier use of the system's memory allocator.
+
+    This mode can also be enabled by setting the environment variable
+    `RTPENGINE_LIGHTWEIGHT` to any value.
+
 - __\-\-num-threads=__*INT*
 
     How many worker threads to create, must be at least one.
@@ -550,6 +560,11 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     When this option is given, __rtpengine__ will delay startup until the
     Redis database adopts the master role (but see below).
 
+    Instead of *IP*:*PORT*, the keyword __sentinel__ can be given, for
+    example *foobar@sentinel/12*: the address is then the current master of
+    a Redis Sentinel group, see __\-\-redis-sentinel__. This is also
+    possible for __\-\-redis-write__ and __\-\-redis-subscribe__.
+
 - __-w__, __\-\-redis-write=__\[*PW*@\]*IP*:*PORT*/*INT*
 
     Configures a second Redis database for write operations.
@@ -561,8 +576,18 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     For password protected Redis servers, the environment variable for the
     password is __RTPENGINE\_REDIS\_WRITE\_AUTH\_PW__.
 
-    When both options are given, __rtpengine__ will start and use the Redis
-    database regardless of the database's role (master or slave).
+    When both options are given, __rtpengine__ will start and use the first
+    database regardless of its role (master or slave). The write database
+    must be the master, as the first one must be when it is used alone.
+
+    Writes that the Redis server refuses (for example __READONLY__ from a
+    replica, or __NOREPLICAS__ from a master that lacks replicas) are logged,
+    at most once a second, and counted in the __rediswriteerrors__ statistic.
+    A write refused with __READONLY__ or __MASTERDOWN__ drops the connection:
+    the server is no longer a master, and the next operation reconnects and
+    checks the role (a replica is then a failed attempt, see
+    __\-\-redis-reconnect-pause__). Other refusals keep the connection, as
+    reconnecting to the same address would not change the server's answer.
 
 - __\-\-redis-subscribe=__\[*PW*@\]*IP*:*PORT*\[/*INT*\]
 
@@ -570,7 +595,10 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     This option takes precedence over __\-\-redis__, if configured.
     When __\-\-subscribe-keyspace__ is also configured, the keyspace part of
     __\-\-redis-subscribe=__ is not used, the former takes precedence.
-    The keyspace number can also be omitted altogether.
+    The keyspace number can also be omitted altogether. With __sentinel__
+    instead of *IP*:*PORT* (see __\-\-redis-sentinel__), the subscription is
+    made on the current master: a replica is not used, even though
+    notifications could be read from one.
 
     For password protected Redis servers, the environment variable for the
     password is __RTPENGINE\_REDIS\_SUBSCRIBE\_AUTH\_PW__.
@@ -627,6 +655,12 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     Default value is -1, meaning that this feature is disabled.
     This parameter can also be set or listed via __rtpengine-ctl__.
 
+    Independently of this parameter, a lost Redis connection is
+    re-established with a single attempt, and a failed attempt can be
+    followed by a pause (see __\-\-redis-reconnect-pause__). The errors
+    counted here are failed attempts, so a role or slow failure counts at
+    most once per pause.
+
 - __\-\-redis-disable-time__
 
     This parameter configures the number of seconds redis communication is
@@ -656,15 +690,149 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     is issued before attempting to connect so the __\-\-redis-cmd-timeout__ value
     will also be added to the total waiting time.
     This is useful if using __\-\-redis-allowed-errors__, when attempting to
-    estimate the total lost time in case of redis failures.
+    estimate the total lost time in case of redis failures (but note that a
+    slow failed attempt is followed by a pause, see
+    __\-\-redis-reconnect-pause__).
     The default value for the connection timeout is 1000ms.
     This parameter can also be set or listed via __rtpengine-ctl__.
+
+- __\-\-redis-reconnect-pause=__*INT*
+
+    Time in milliseconds during which Redis operations on a connection are
+    skipped (not written), and no new attempt is made to re-establish it,
+    after an attempt that failed because the server does not have the
+    required role, or that took __\-\-redis-reconnect-slow__ or more. 0
+    disables the pause. The default value is 1000.
+
+    An attempt is made by one thread, without holding the connection's
+    lock. The other operations on that connection wait for it for up to
+    __\-\-redis-reconnect-slow__, then are skipped too, except the deletion
+    of a call, which waits for the attempt to end. A command on an
+    established connection still holds the lock until it is answered or
+    __\-\-redis-cmd-timeout__ expires.
+
+- __\-\-redis-reconnect-slow=__*INT*
+
+    A failed attempt to re-establish a Redis connection that took this many
+    milliseconds or more (typically a timeout) is followed by the pause of
+    __\-\-redis-reconnect-pause__; a quicker failure, such as a refused
+    connection, is retried by the next operation. 0 pauses after every
+    failed attempt. This is also how long the other operations, except
+    deletions, wait for an attempt in progress. The default value is 100.
 
 - __\-\-redis-resolve-on-reconnect__
 
     Enable 'redis resolve on reconnect' functionality: when re-connecting to the
     remote redis server try to re-resolve if the redis hostname was an FQDN
     and not IP address. It is a boolean value (either __true__ or __false__).
+
+- __\-\-redis-repair-writes__
+
+    Write again, in the background, the own calls whose last Redis write
+    was not stored: refused by the server (for example __NOREPLICAS__ after
+    a failover), lost with the connection, or skipped while the connection
+    was down or paused. A call that still exists is written with its
+    current state; for a call that is gone, its key is deleted, unless a new
+    call uses the same ID. Signalling writes go first. A write that fails
+    again is retried after one second, and at most 100000 calls are kept.
+    Each stored write is counted in the __redisrepairedwrites__ statistic.
+    The deletions assume that this instance is the only writer of its
+    database, or that call-ids are not reused. It is a boolean value
+    (either __true__ or __false__), and it is off by default.
+
+- __\-\-redis-resync-on-master-change__
+
+    After a change of Redis master, write again every own call stored at
+    least once, and make again the recent deletions of own calls (see
+    __\-\-redis-resync-delete-window__): a new master may lack writes that
+    the old one acknowledged but had not replicated. A change is seen when
+    the write connection reconnects to a server with another replication ID
+    (__master\_replid__), as after a failover or a restart of the master.
+    The writes go through __\-\-redis-repair-writes__, which this option
+    enables, with the same assumption about deletions. Resyncs, and the
+    calls and deletions they queue, are counted in the __redisresyncs__,
+    __redisresynccalls__ and __redisresyncdeletes__ statistics. It is a
+    boolean value (either __true__ or __false__), and it is off by default.
+
+- __\-\-redis-resync-delete-window=__*INT*
+
+    How long, in milliseconds, the deletions of own calls are remembered for
+    __\-\-redis-resync-on-master-change__. It should be longer than a
+    failover plus the replication lag. The default value is 30000. Only
+    valid with __\-\-redis-resync-on-master-change__.
+
+- __\-\-redis-resync-delete-max=__*INT*
+
+    How many deletions of own calls are remembered at most for
+    __\-\-redis-resync-on-master-change__; beyond that, the oldest are
+    dropped, and their number is logged at the next resync. The default
+    value is 4096. Only valid with __\-\-redis-resync-on-master-change__.
+
+- __\-\-redis-sentinel=__\[*PW*@\]*IP*:*PORT*\[,*IP*:*PORT*...\]
+
+    The Redis Sentinels to ask for the master, for every Redis option given
+    with __sentinel__ instead of *IP*:*PORT*; requires
+    __\-\-redis-sentinel-master__. Their password, usually not the one of
+    the data nodes, is given before the `@` symbol or in
+    __RTPENGINE\_REDIS\_SENTINEL\_AUTH\_PW__. Host names are resolved at
+    startup, and before each query with __\-\-redis-resolve-on-reconnect__.
+
+    The Sentinels are asked every __\-\-redis-sentinel-interval__ and when a
+    connection finds a replica. The highest configuration epoch wins, and
+    never an older one than the master in use: if all are older (Sentinels
+    redeployed without their state), an error is logged and __rtpengine__
+    must be restarted. The master is checked with __ROLE__, then every
+    connection through Sentinel moves to it at its next operation, a
+    keyspace subscription within a second. These connections require the
+    master role, as the write connection does. Set
+    __\-\-redis-cmd-timeout__ (for example to 1000): without it, a master
+    that stops answering holds Redis operations until it answers again.
+
+    If no Sentinel answers at startup, __rtpengine__ does not start unless
+    __\-\-no-redis-required__ is given; if none answers later, the last
+    master is kept.
+
+- __\-\-redis-sentinel-master=__*STRING*
+
+    The name of the master that the Redis Sentinels monitor.
+
+- __\-\-redis-sentinel-interval=__*INT*
+
+    How often, in milliseconds, the Redis Sentinels are asked for the master
+    when nothing prompted a query. The default value is 1000.
+    __\-\-redis-sentinel-master__ and __\-\-redis-sentinel-interval__ are
+    refused without a Redis option that uses __sentinel__.
+
+- __\-\-redis-cafile=__*FILE*
+- __\-\-redis-capath=__*PATH*
+- __\-\-redis-certfile=__*FILE*
+- __\-\-redis-keyfile=__*FILE*
+
+    Use TLS for every Redis connection, including the keyspace subscription
+    and the asynchronous deletions. As for the __mqtt__ options, at least
+    __cafile__ or __capath__ must be given to enable TLS, and both
+    __certfile__ and __keyfile__ for a client certificate; files are in PEM
+    format, without password protection, and TLS 1.2 is the minimum. The
+    server's certificate must come from one of these CAs and match, in its
+    subjectAltName, the host name as given (a wildcard only as a whole first
+    label) or the IP address (no SNI is sent then), or
+    __\-\-redis-tls-server-name__. A refused certificate or a handshake that
+    times out is a failed connection; with no __\-\-redis-cmd-timeout__,
+    __\-\-redis-connect-timeout__ bounds the handshake. These options are
+    only available in a build with __hiredis\_ssl__ (hiredis 1.0 or newer).
+
+    With __\-\-redis-sentinel__, the Sentinels and the role checks of the
+    masters they name use TLS too, with the same files: a Sentinel's
+    certificate must match its host as given in __\-\-redis-sentinel__, a
+    master's the address that the Sentinels give, or
+    __\-\-redis-tls-server-name__.
+
+- __\-\-redis-tls-server-name=__*NAME*
+
+    The name to send (as SNI) and to expect in the certificate of every
+    Redis data node, instead of the host or address of each (for example
+    the name of a managed service). Requires __\-\-redis-cafile__ or
+    __\-\-redis-capath__.
 
 - __\-\-redis-format=bencode__\|__JSON__
 
@@ -745,7 +913,8 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
 - __\-\-homer=__*IP46*:*PORT*
 
     Enables sending the decoded contents of RTCP packets to a Homer SIP
-    capture server.
+    capture server, including RTCP reports generated by rtpengine itself
+    when generate RTCP is enabled (even if no original RTCP was received).
     The transport is HEP version 3 and payload format is JSON.
     This argument takes an IP address and a port number as value.
     Also enables sending the control NG traffic to a capturing agent.
@@ -769,7 +938,7 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
 - __\-\-homer-enable-ng__
 
     Enables sending control NG packages to a Homer capturing software. The
-    capturing agent part is not officialy supported OOTB, but it can be
+    capturing agent part is not officially supported OOTB, but it can be
     achieved with Kamailio by using the config. For this feature to work one
     has to set at least the homer parameter.
 
@@ -876,6 +1045,27 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     __rtpengine__) instead of media streams as they are received. This makes it
     possible to include manipulated and generated media (such as from the __play
     media__ command) in the recordings.
+
+- __\-\-record-both__
+
+    Apply media recording to **both** ingress (received) and egress (sent) media
+    streams simultaneously.
+
+    By default, without either __\-\-record-egress__ or __\-\-record-both__, only
+    ingress media (packets as they arrive at __rtpengine__) is recorded. When
+    __\-\-record-egress__ is used alone, only egress media (packets as they leave
+    __rtpengine__) is recorded instead.
+
+    With __\-\-record-both__, neither direction is excluded: every packet is
+    recorded twice — once on ingress and once on egress — so that the recording
+    captures the full picture.
+
+    This option implies the behaviour of __\-\-record-egress__ in addition to the
+    default ingress recording.  It takes effect wherever a recording is active
+    (i.e. the `record-call` flag has been set on the call).
+
+    __\-\-record-both__ supersedes __\-\-record-egress__: if both flags are
+    supplied, the behaviour is identical to __\-\-record-both__ alone.
 
 - __\-\-iptables-chain=__*STRING*
 
@@ -1593,6 +1783,25 @@ call to inject-DTMF won't be sent to __\-\-dtmf-log-dest=__ or __\-\-listen-tcp-
     Enable measuring RTP metrics even for plain RTP passthrough scenarios. Without
     that option, RTP metrics are measured only in transcoding scenarios.
 
+- __\-\ssrc-reporting=full__\|__inline__\|__global__\|__none__
+
+    Controls the format the SSRC statistics (primarily relevant for MOS and
+    other RTP metrics) in the responses to __delete__ and __query__ messages.
+
+    The __inline__ format puts the statistics of media sources relevant to a
+    media stream within the reporting section that belongs to that media
+    stream.
+
+    The __global__ format only lists the numeric SSRC identifiers relevant to a
+    media stream within its own section, and puts the actual statistics in a
+    global section, indexed by the SSRC identifiers.
+
+    The __full__ format combines both of the above, resulting in a duplication
+    of all statistics and therefore a significant increase in message size.
+
+    The current default is __full__ as this is the legacy format, and is
+    required by some controlling agents.
+
 - __\-\-rtcp-interval=__*INT*
 
     Delay in milliseconds between RTCP packets when generate-rtcp flag is on. The
@@ -2056,6 +2265,10 @@ IPv6.
     Redis server password for write operations, if __\-\-redis__ has been
     specified, in which case the one specified in __\-\-redis__ will be used for
     read operations only.
+
+- __RTPENGINE\_REDIS\_SENTINEL\_AUTH\_PW__
+
+    Redis Sentinel password, for __\-\-redis-sentinel__.
 
 ## FILES
 

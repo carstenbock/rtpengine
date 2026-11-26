@@ -39,6 +39,7 @@
 #include "bufferpool.h"
 
 #include "nft_rtpengine.h"
+#include "common.h"
 
 struct iterator_helper {
 	uint64_t		count;
@@ -68,16 +69,15 @@ unsigned int call_socket_cpu_affinity = 0;
 static int64_t add_ongoing_calls_dur_in_interval(int64_t interval_start, int64_t interval_duration);
 static void __call_free(call_t *p);
 static void __call_cleanup(call_t *c);
-static void __monologue_stop(struct call_monologue *ml);
-static void media_stop(struct call_media *m);
 __attribute__((nonnull(1, 2, 4)))
 static struct media_subscription *__subscribe_medias_both_ways(struct call_media * a, struct call_media * b,
 		bool is_offer, medias_q *);
 static void call_stream_crypto_reset(struct packet_stream *ps);
+static bool op_is_offer(enum ng_opmode op);
+
 
 /* called with call->master_lock held in R */
 static void call_timer_delete_monologues(call_t *c) {
-	struct call_monologue *ml;
 	int64_t min_deleted = 0;
 	bool update = false;
 
@@ -85,9 +85,7 @@ static void call_timer_delete_monologues(call_t *c) {
 	rwlock_unlock_r(&c->master_lock);
 	rwlock_lock_w(&c->master_lock);
 
-	for (__auto_type i = c->monologues.head; i; i = i->next) {
-		ml = i->data;
-
+	IQUEUE_FOREACH(&c->monologues, ml) {
 		if (!ml->deleted_us)
 			continue;
 		if (ml->deleted_us > rtpe_now) {
@@ -128,12 +126,11 @@ static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 	bool do_update = false;
 	bool has_srtp = false;
 	bool recv_checked = false;
-	struct packet_stream *ps;
 	int tmp_t_reason = UNKNOWN;
 	enum call_stream_state css;
-	int64_t timestamp;
 
 	hlp->count++;
+	rtpe_now = now_us();
 
 	rwlock_lock_r(&c->master_lock);
 	log_info_call(c);
@@ -143,8 +140,7 @@ static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 	if (final_timeout && rtpe_now >= (c->created + final_timeout)) {
 		ilog(LOG_INFO, "Closing call due to final timeout");
 		tmp_t_reason = FINAL_TIMEOUT;
-		for (__auto_type it = c->monologues.head; it; it = it->next) {
-			__auto_type ml = it->data;
+		IQUEUE_FOREACH(&c->monologues, ml) {
 			ml->terminated = rtpe_now;
 			ml->term_reason = tmp_t_reason;
 		}
@@ -176,10 +172,9 @@ static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 
 	ice_fragments_cleanup(c->sdp_fragments, false);
 
-	for (__auto_type it = c->streams.head; it; it = it->next) {
-		ps = it->data;
-
-		timestamp = packet_stream_last_packet(ps);
+	IQUEUE_FOREACH(&c->streams, ps) {
+		int64_t last_packet = packet_stream_last_packet(ps);
+		int64_t timestamp = last_packet;
 
 		if (!ps->media)
 			continue;
@@ -202,19 +197,22 @@ static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 		if (css == CSS_ICE)
 			timestamp = atomic64_get_na(&ps->media->ice_agent->last_activity);
 
+		int64_t last_kernel_packet = atomic64_get_na(&ps->stats_in->last_packet_us);
+		int64_t last_user_packet = atomic64_get_na(&ps->last_packet_us);
+
 		if (PS_ISSET(ps, RTP)) {
-			if (rtpe_now - atomic64_get_na(&ps->stats_in->last_packet_us) < 2000000LL) {
+			if (rtpe_now - last_kernel_packet < 2000000LL) {
 				// kernel activity
-				if (rtpe_now - atomic64_get_na(&ps->last_packet_us) < 2000000LL)
+				if (rtpe_now - last_user_packet < 2000000LL)
 					hlp->user_kernel_streams++; // user activity
 				else
 					hlp->kernel_streams++;
 			}
-			else if (rtpe_now - atomic64_get_na(&ps->last_packet_us) < 2000000LL)
+			else if (rtpe_now - last_user_packet < 2000000LL)
 				hlp->user_streams++; // user activity
 		}
 
-		bool active_media = (rtpe_now - packet_stream_last_packet(ps) < 1000000LL);
+		bool active_media = (rtpe_now - last_packet < 1000000LL);
 		if (active_media)
 			CALL_CLEAR(sfd->call, FOREIGN_MEDIA);
 
@@ -244,20 +242,19 @@ no_sfd:
 	if (!recv_checked && !recv_good)
 		recv_good = silent_good;
 
-	for (__auto_type it = c->medias.head; it; it = it->next) {
-		struct call_media *media = it->data;
+	IQUEUE_FOREACH(&c->medias, media) {
 		if (media->protocol && media->protocol->srtp)
 			has_srtp = true;
 
 		if (rtpe_config.measure_rtp)
 			ssrc_collect_metrics(media);
-		if (MEDIA_ISSET(media, TRANSCODING))
+		if (call_media_is_transcoding(media))
 			hlp->transcoded_media++;
 
 		for (__auto_type l = media->ssrc_hash_in.nq.head; l; l = l->next) {
 			struct ssrc_entry_call *ctx = l->data;
 
-			if (rtpe_now - atomic64_get_na(&ctx->stats->last_packet_us) < 2000000L)
+			if (rtpe_now - (int64_t) atomic64_get_na(&ctx->stats->last_packet_us) < 2000000L)
 				payload_tracker_add(&ctx->tracker,
 						atomic_get_na(&ctx->stats->last_pt));
 		}
@@ -265,7 +262,7 @@ no_sfd:
 		for (__auto_type l = media->ssrc_hash_out.nq.head; l; l = l->next) {
 			struct ssrc_entry_call *ctx = l->data;
 
-			if (rtpe_now - atomic64_get_na(&ctx->stats->last_packet_us) < 2000000L)
+			if (rtpe_now - (int64_t )atomic64_get_na(&ctx->stats->last_packet_us) < 2000000L)
 				payload_tracker_add(&ctx->tracker,
 						atomic_get_na(&ctx->stats->last_pt));
 		}
@@ -276,7 +273,7 @@ no_sfd:
 			goto out;
 
 		// update every 5 minutes
-		if (has_srtp && rtpe_now - atomic64_get_na(&c->last_redis_update_us) > 60*5*1000000LL)
+		if (has_srtp && rtpe_now - (int64_t) atomic64_get_na(&c->last_redis_update_us) > 60*5*1000000LL)
 			do_update = true;
 
 		goto out;
@@ -285,8 +282,7 @@ no_sfd:
 	if (c->ml_deleted_us)
 		goto out;
 
-	for (__auto_type it = c->monologues.head; it; it = it->next) {
-		__auto_type ml = it->data;
+	IQUEUE_FOREACH(&c->monologues, ml) {
 		ml->terminated = rtpe_now;
 		ml->term_reason = tmp_t_reason;
 	}
@@ -441,8 +437,8 @@ fault:
 
 void kill_calls_timer(GSList *list, const char *url) {
 	call_t *ca;
-	struct call_monologue *cm;
 	char *url_prefix = NULL, *url_suffix = NULL;
+	const char *needle;
 	struct xmlrpc_helper *xh = NULL;
 	char url_buf[128];
 
@@ -453,10 +449,10 @@ void kill_calls_timer(GSList *list, const char *url) {
 	if (url) {
 		xh = g_new(__typeof(*xh), 1);
 		url_prefix = NULL;
-		url_suffix = strstr(url, "%%");
-		if (url_suffix) {
-			url_prefix = strndup(url, url_suffix - url);
-			url_suffix = strdup(url_suffix + 2);
+		needle = strstr(url, "%%");
+		if (needle) {
+			url_prefix = strndup(url, needle - url);
+			url_suffix = strdup(needle + 2);
 		}
 		else
 			url_suffix = strdup(url);
@@ -497,8 +493,7 @@ void kill_calls_timer(GSList *list, const char *url) {
 
 		switch (rtpe_config.fmt) {
 		case XF_SEMS:
-			for (__auto_type csl = ca->monologues.head; csl; csl = csl->next) {
-				cm = csl->data;
+			IQUEUE_FOREACH(&ca->monologues, cm) {
 				if (!cm->tag.s || !cm->tag.len)
 					continue;
 				g_queue_push_tail(&xh->strings, strdup(url_buf));
@@ -511,8 +506,7 @@ void kill_calls_timer(GSList *list, const char *url) {
 			g_queue_push_tail(&xh->strings, str_dup(&ca->callid));
 			break;
 		case XF_KAMAILIO:
-			for (__auto_type csl = ca->monologues.head; csl; csl = csl->next) {
-				cm = csl->data;
+			IQUEUE_FOREACH(&ca->monologues, cm) {
 				if (!cm->tag.s || !cm->tag.len)
 					continue;
 
@@ -692,7 +686,7 @@ const struct extmap_ops extmap_ops_long = {
 
 struct call_media *call_media_new(call_t *call) {
 	struct call_media *med;
-	med = uid_alloc(&call->medias);
+	med = iuid_alloc(&call->medias);
 	med->call = call;
 	codec_store_init(&med->codecs, med);
 	codec_store_init(&med->offered_codecs, med);
@@ -751,7 +745,7 @@ static struct call_media *call_get_media(struct call_monologue *ml, const str *t
 	med = call_media_new(call);
 	med->monologue = ml;
 	med->index = want_index;
-	med->type = call_str_cpy(type);
+	memory_arena_str_cpy_free(&med->type, type);
 	med->type_id = type_id;
 
 	ml->medias->pdata[arr_index] = med;
@@ -811,8 +805,7 @@ static struct endpoint_map *__hunt_endpoint_map(struct call_media *media, unsign
 			return em;
 	}
 
-	for (__auto_type l = media->endpoint_maps.tail; l; l = l->prev) {
-		struct endpoint_map *em = l->data;
+	IQUEUE_FOREACH_REV(&media->endpoint_maps, em) {
 		if (em->logical_intf != media->logical_intf)
 			continue;
 
@@ -847,6 +840,18 @@ static struct endpoint_map *__hunt_endpoint_map(struct call_media *media, unsign
 	return NULL;
 }
 
+/* "local-port" and "from-local-port": the port requested for this media section, for
+ * endpoint maps that don't have their ports open yet */
+static void __endpoint_map_want_port(struct endpoint_map *em, const GArray *ports, unsigned int idx) {
+	if (!em || !ports || idx >= ports->len)
+		return;
+	for (auto_iter(l, em->intf_sfds.head); l; l = l->next) {
+		if (l->data->list.length)
+			return;
+	}
+	em->wanted_port = g_array_index(ports, unsigned int, idx);
+}
+
 static struct endpoint_map *__get_endpoint_map(struct call_media *media, unsigned int num_ports,
 		const struct endpoint *ep, const sdp_ng_flags *flags, bool always_reuse)
 {
@@ -869,19 +874,20 @@ static struct endpoint_map *__get_endpoint_map(struct call_media *media, unsigne
 	if (em) {
 		if (__endpoint_map_truncate(em, want_interfaces, num_ports)) {
 			media->endpoint_map = em;
+			__endpoint_map_want_port(em, flags ? flags->local_ports : NULL, media->index - 1);
 			return em;
 		}
 	}
 
 	dbg_int("allocating new %sendpoint map", ep ? "" : "wildcard ");
-	em = uid_alloc(&media->call->endpoint_maps);
+	em = iuid_alloc(&media->call->endpoint_maps);
 	if (ep)
 		em->endpoint = *ep;
 	else
 		em->wildcard = 1;
 	em->logical_intf = media->logical_intf;
 	t_queue_init(&em->intf_sfds);
-	t_queue_push_tail(&media->endpoint_maps, em);
+	i_queue_push_tail(&media->endpoint_maps, em);
 	em->num_ports = num_ports;
 	media->endpoint_map = em;
 
@@ -894,19 +900,19 @@ static struct endpoint_map *__get_endpoint_map(struct call_media *media, unsigne
 		t_queue_push_tail(&em->intf_sfds, em_il);
 	}
 
+	__endpoint_map_want_port(em, flags ? flags->local_ports : NULL, media->index - 1);
+
 	return em;
 }
 
 static void __assign_stream_fds(struct call_media *media, sfd_intf_list_q *intf_sfds) {
 	int reset_ice = 0;
 
-	for (__auto_type k = media->streams.head; k; k = k->next) {
-		struct packet_stream *ps = k->data;
-
+	IQUEUE_FOREACH(&media->streams, ps) {
 		// use opaque pointer to detect changes
 		void *old_selected_sfd = ps->selected_sfd;
 
-		t_queue_clear(&ps->sfds);
+		t_queue_clear_full(&ps->sfds, stream_fd_dec);
 		bool sfd_found = false;
 		stream_fd *intf_sfd = NULL;
 
@@ -968,7 +974,7 @@ TYPED_GHASHTABLE_IMPL(rtp_stats_ht, g_direct_hash, g_direct_equal, NULL, __rtp_s
 struct packet_stream *__packet_stream_new(call_t *call) {
 	struct packet_stream *stream;
 
-	stream = uid_alloc(&call->streams);
+	stream = iuid_alloc(&call->streams);
 	mutex_init(&stream->lock);
 	stream->call = call;
 	atomic64_set_na(&stream->last_packet_us, rtpe_now);
@@ -997,12 +1003,12 @@ static int __num_media_streams(struct call_media *media, unsigned int num_ports)
 	while (media->streams.length < num_ports) {
 		stream = __packet_stream_new(call);
 		stream->media = media;
-		t_queue_push_tail(&media->streams, stream);
+		i_queue_push_tail(&media->streams, stream);
 		stream->component = media->streams.length;
 		ret++;
 	}
 
-	t_queue_truncate(&media->streams, num_ports);
+	i_queue_truncate(&media->streams, num_ports);
 
 	return ret;
 }
@@ -1036,9 +1042,14 @@ static void __fill_stream(struct packet_stream *ps, const struct endpoint *epp, 
 				&& ep.address.family != ps->selected_sfd->socket.family)
 		{
 			if (ep.address.family && !is_trickle_ice_address(&ep))
+			{
+				const char *socket_family = ps->selected_sfd->socket.family
+								? ps->selected_sfd->socket.family->name : "none";
+
 				ilog(LOG_WARN, "Ignoring updated remote endpoint %s%s%s as the local "
 						"socket is %s", FMT_M(endpoint_print_buf(&ep)),
-						ps->selected_sfd->socket.family->name);
+						socket_family);
+			}
 			return;
 		}
 
@@ -1075,29 +1086,36 @@ static void __fill_stream(struct packet_stream *ps, const struct endpoint *epp, 
 		PS_SET(ps, NAT_WAIT);
 }
 
+
+static void call_media_reset_crypto_roc(struct call_media *media) {
+	ilog(LOG_DEBUG, "Resetting SRTP sequencing/ROC");
+
+	mutex_lock(&media->ssrc_hash_in.lock);
+	for (GList *l = media->ssrc_hash_in.nq.head; l; l = l->next) {
+		struct ssrc_entry_call *se = l->data;
+		atomic_set_na(&se->stats->ext_seq, 0);
+	}
+	mutex_unlock(&media->ssrc_hash_in.lock);
+
+	mutex_lock(&media->ssrc_hash_out.lock);
+	for (GList *l = media->ssrc_hash_out.nq.head; l; l = l->next) {
+		struct ssrc_entry_call *se = l->data;
+		atomic_set_na(&se->stats->ext_seq, 0);
+	}
+	mutex_unlock(&media->ssrc_hash_out.lock);
+}
+
+
 static void call_stream_crypto_reset(struct packet_stream *ps) {
 	ilog(LOG_DEBUG, "Resetting crypto context");
 
+	if (!PS_ISSET(ps, RTP))
+		return;
+
 	crypto_reset(&ps->crypto);
-
-	struct call_media *media = ps->media;
-
-	if (PS_ISSET(ps, RTP)) {
-		mutex_lock(&media->ssrc_hash_in.lock);
-		for (GList *l = media->ssrc_hash_in.nq.head; l; l = l->next) {
-			struct ssrc_entry_call *se = l->data;
-			atomic_set_na(&se->stats->ext_seq, 0);
-		}
-		mutex_unlock(&media->ssrc_hash_in.lock);
-
-		mutex_lock(&media->ssrc_hash_out.lock);
-		for (GList *l = media->ssrc_hash_out.nq.head; l; l = l->next) {
-			struct ssrc_entry_call *se = l->data;
-			atomic_set_na(&se->stats->ext_seq, 0);
-		}
-		mutex_unlock(&media->ssrc_hash_out.lock);
-	}
+	call_media_reset_crypto_roc(ps->media);
 }
+
 
 /* called with call locked in R or W, but ps not locked */
 enum call_stream_state call_stream_state_machine(struct packet_stream *ps) {
@@ -1152,8 +1170,8 @@ enum call_stream_state call_stream_state_machine(struct packet_stream *ps) {
 }
 
 void call_media_state_machine(struct call_media *m) {
-	for (__auto_type l = m->streams.head; l; l = l->next)
-		call_stream_state_machine(l->data);
+	IQUEUE_FOREACH(&m->streams, ps)
+		call_stream_state_machine(ps);
 }
 
 bool __init_stream(struct packet_stream *ps) {
@@ -1165,8 +1183,7 @@ bool __init_stream(struct packet_stream *ps) {
 
 	if (MEDIA_ISSET(media, DTLS)) {
 		dtls_conn = dtls_ptr(ps->selected_sfd);
-		if (dtls_conn)
-			dtls_active = dtls_is_active(dtls_conn);
+		dtls_active = dtls_is_active(dtls_conn);
 	}
 	else
 		dtls_shutdown(ps);
@@ -1191,22 +1208,31 @@ bool __init_stream(struct packet_stream *ps) {
 
 	if (MEDIA_ISSET(media, DTLS) && !PS_ISSET(ps, FALLBACK_RTCP)) {
 		// we try to retain our role if possible, but must handle a role switch
-		if ((dtls_active && !MEDIA_ISSET(media, SETUP_ACTIVE))
-				|| (!dtls_active && !MEDIA_ISSET(media, SETUP_PASSIVE)))
-			dtls_active = -1;
 		if (dtls_active == -1)
-			dtls_active = (PS_ISSET(ps, FILLED) && MEDIA_ISSET(media, SETUP_ACTIVE));
-		dtls_connection_init(&ps->ice_dtls, ps, dtls_active, call->dtls_cert);
+			dtls_active = !MEDIA_ISSET(media, SETUP_PASSIVE);
+		else if (dtls_active == 0 && !MEDIA_ISSET(media, SETUP_PASSIVE))
+			dtls_active = true;
+		else if (dtls_active == 1 && !MEDIA_ISSET(media, SETUP_ACTIVE))
+			dtls_active = false;
+
+		bool restarted = false;
+		restarted |= dtls_connection_init(&ps->ice_dtls, ps, dtls_active, call->dtls_cert);
 		for (__auto_type l = ps->sfds.head; l; l = l->next) {
 			stream_fd *sfd = l->data;
-			dtls_connection_init(&sfd->dtls, ps, dtls_active, call->dtls_cert);
+			restarted |= dtls_connection_init(&sfd->dtls, ps, dtls_active, call->dtls_cert);
 		}
 
-		if (!PS_ISSET(ps, FINGERPRINT_VERIFIED) && media->fingerprint.hash_func
-				&& media->fingerprint.digest_len && ps->dtls_cert)
-		{
-			if (dtls_verify_cert(ps))
-				return false;
+		if (restarted) {
+			PS_CLEAR(ps, FINGERPRINT_VERIFIED);
+			call_media_reset_crypto_roc(media);
+		}
+		else {
+			if (!PS_ISSET(ps, FINGERPRINT_VERIFIED) && media->fingerprint.hash_func
+					&& media->fingerprint.digest_len && ps->dtls_cert)
+			{
+				if (dtls_verify_cert(ps))
+					return false;
+			}
 		}
 	}
 
@@ -1258,8 +1284,7 @@ void __add_sink_handler(sink_handler_q *q, struct packet_stream *sink, const str
 
 // called once before calling __streams_set_sinks once for each sink
 static void __reset_streams(struct call_media *media) {
-	for (__auto_type l = media->streams.head; l; l = l->next) {
-		struct packet_stream *ps = l->data;
+	IQUEUE_FOREACH(&media->streams, ps) {
 		t_queue_clear_full(&ps->rtp_sinks, free_sink_handler);
 		t_queue_clear_full(&ps->rtcp_sinks, free_sink_handler);
 		t_queue_clear_full(&ps->rtp_mirrors, free_sink_handler);
@@ -1276,9 +1301,7 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 
 	dbg_int("Stream set flags media %u", A->index);
 
-	for (__auto_type l = A->streams.head; l; l = l->next) {
-		__auto_type a = l->data;
-
+	IQUEUE_FOREACH(&A->streams, a) {
 		/* RTP */
 		PS_SET(a, RTP); /* XXX technically not correct, could be udptl too */
 
@@ -1292,7 +1315,6 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 				ilog(LOG_WARN, "Both strict-source and media-handover are set, "
 						"which are mutually exclusive");
 		}
-		bf_copy_same(&a->ps_flags, &A->media_flags, SHARED_FLAG_ICE);
 
 		/* RTCP */
 		if (!MEDIA_ISSET(A, RTCP_MUX))
@@ -1306,9 +1328,8 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 
 		/* if muxing, this is the fallback RTCP port. it also contains the RTCP
 		 * crypto context */
-		l = l->next;
-		assert(l != NULL);
-		a = l->data;
+		a = IQUEUE_NEXT(&A->streams, a);
+		assert(a != NULL);
 
 		PS_CLEAR(a, RTP);
 		PS_SET(a, RTCP);
@@ -1332,7 +1353,6 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
 				ilog(LOG_WARN, "Both strict-source and media-handover are set, "
 						"which are mutually exclusive");
 		}
-		bf_copy_same(&a->ps_flags, &A->media_flags, SHARED_FLAG_ICE);
 
 		PS_CLEAR(a, ZERO_ADDR);
 
@@ -1351,18 +1371,16 @@ static bool __init_streams(struct call_media *A, const struct stream_params *sp,
  */
 __attribute__((nonnull(1, 2, 4)))
 static bool __streams_set_sinks(struct call_media *A, struct call_media *B,
-		const sdp_ng_flags *flags, const struct sink_attrs *attrs) {
-	__auto_type la = A->streams.head;
-	__auto_type lb = B->streams.head;
+		const sdp_ng_flags *flags, const struct sink_attrs *attrs)
+{
+	__auto_type a_rtp = A->streams.head;
+	__auto_type b_rtp = B->streams.head;
 
 	dbg_int("Sink init media %u -> %u", A->index, B->index);
 
-	while (la) {
-		if (!lb)
+	while (a_rtp) {
+		if (!b_rtp)
 			break; // nothing left to do
-
-		__auto_type a_rtp = la->data;
-		__auto_type b_rtp = lb->data;
 
 		/* RTP */
 		// reflect media - pretend reflection also for blackhole, as otherwise
@@ -1388,15 +1406,13 @@ static bool __streams_set_sinks(struct call_media *A, struct call_media *B,
 		}
 
 		/* RTCP */
-		lb = lb->next;
-		assert(lb != NULL);
-		__auto_type b_rtcp = lb->data;
+		__auto_type b_rtcp = IQUEUE_NEXT(&B->streams, b_rtp);
+		assert(b_rtcp != NULL);
 
 		/* if muxing, this is the fallback RTCP port. it also contains the RTCP
 		 * crypto context */
-		la = la->next;
-		assert(la != NULL);
-		__auto_type a_rtcp = la->data;
+		__auto_type a_rtcp = IQUEUE_NEXT(&A->streams, a_rtp);
+		assert(a_rtcp != NULL);
 
 		if (attrs->egress)
 			goto no_rtcp;
@@ -1421,132 +1437,153 @@ static bool __streams_set_sinks(struct call_media *A, struct call_media *B,
 		}
 
 no_rtcp:
-		la = la->next;
-		lb = lb->next;
+		a_rtp = IQUEUE_NEXT(&A->streams, a_rtcp);
+		b_rtp = IQUEUE_NEXT(&B->streams, b_rtcp);
 	}
 
 	return true;
 }
 
+
+// processing of ICE options from a received SDP
 __attribute__((nonnull(1, 2, 3)))
-static void __ice_offer(const sdp_ng_flags *flags, struct call_media *this,
-		struct call_media *other, bool ice_restart)
+static void ice_accept(const sdp_ng_flags *flags, struct call_media *sender, const struct stream_params *sp)
 {
-	// the default is to pass through the offering client's choice
-	if (!MEDIA_ISSET(this, INITIALIZED))
-		bf_copy_same(&this->media_flags, &other->media_flags, MEDIA_FLAG_ICE);
-	// unless instructed not to
-	if (flags->ice_option == ICE_REMOVE)
-		MEDIA_CLEAR(this, ICE);
-	else if (flags->ice_option != ICE_DEFAULT) {
-		if (flags->opmode != OP_ANSWER && flags->opmode != OP_PUBLISH)
-			MEDIA_SET(this, ICE);
+	if (MEDIA_ISSET(sender, PASSTHRU)) {
+		bf_copy_same(&sender->media_flags, &sp->sp_flags,
+				SHARED_FLAG_ICE |
+				SHARED_FLAG_ICE2 |
+				SHARED_FLAG_TRICKLE_ICE |
+				SHARED_FLAG_ICE_LITE_PEER |
+				SHARED_FLAG_END_OF_CANDIDATES);
+
+		return;
 	}
+
+	if (!sp->rtp_endpoint.port)
+		return;
+
+	if (!op_is_offer(flags->opmode) && flags->opmode != OP_PUBLISH) {
+		// answer SDP
+		if (!SP_ISSET(sp, ICE))
+			MEDIA_CLEAR(sender, ICE);
+		// a zero address in an answer is sendonly unless the answer trickles ICE
+		bf_copy_same(&sender->media_flags, &sp->sp_flags,
+				SHARED_FLAG_TRICKLE_ICE |
+				SHARED_FLAG_END_OF_CANDIDATES);
+
+		return;
+	}
+
+	// received offer SDP
+	bf_copy_same(&sender->media_flags, &sp->sp_flags,
+			SHARED_FLAG_ICE |
+			SHARED_FLAG_ICE2 |
+			SHARED_FLAG_TRICKLE_ICE |
+			SHARED_FLAG_ICE_LITE_PEER |
+			SHARED_FLAG_END_OF_CANDIDATES);
 
 	if (flags->ice_reject)
-		MEDIA_CLEAR(other, ICE);
+		MEDIA_CLEAR(sender, ICE);
 
-	if (flags->passthrough_on) {
-		ilog(LOG_DEBUG, "enabling passthrough mode");
-		MEDIA_SET(this, PASSTHRU);
-		MEDIA_SET(other, PASSTHRU);
+	if (!MEDIA_ISSET(sender, ICE))
 		return;
+
+	if (flags->ice_lite_option == ICE_LITE_OFF || flags->ice_lite_option == ICE_LITE_FWD)
+		MEDIA_CLEAR(sender, ICE_LITE_SELF);
+	else if (flags->ice_lite_option == ICE_LITE_BKW || flags->ice_lite_option == ICE_LITE_BOTH)
+		MEDIA_SET(sender, ICE_LITE_SELF);
+
+	// determine ICE roles
+	// ICE_CONTROLLING is from our POV, the other ICE flags are from peer's POV
+	if (MEDIA_ISSET(sender, ICE_LITE_PEER) && !MEDIA_ISSET(sender, ICE_LITE_SELF))
+		MEDIA_SET(sender, ICE_CONTROLLING);
+	else if (!MEDIA_ISSET(sender, INITIALIZED) || ice_is_restart(sender->ice_agent, sp)) {
+		if (MEDIA_ISSET(sender, ICE_LITE_SELF))
+			MEDIA_CLEAR(sender, ICE_CONTROLLING);
+		else if (flags->opmode == OP_OFFER || flags->opmode == OP_PUBLISH)
+			MEDIA_CLEAR(sender, ICE_CONTROLLING);
+		else
+			MEDIA_SET(sender, ICE_CONTROLLING);
 	}
-	if (flags->passthrough_off) {
-		ilog(LOG_DEBUG, "disabling passthrough mode");
-		MEDIA_CLEAR(this, PASSTHRU);
-		MEDIA_CLEAR(other, PASSTHRU);
+}
+
+
+// ICE processing for an outgoing SDP
+__attribute__((nonnull(1, 2)))
+static void ice_set_options(const sdp_ng_flags *flags, struct call_media *receiver, bool deflt)
+{
+	if (MEDIA_ISSET(receiver, PASSTHRU))
 		return;
+
+	if (!op_is_offer(flags->opmode))
+		return;
+
+	if (flags->ice_option == ICE_REMOVE)
+		MEDIA_CLEAR(receiver, ICE);
+	else if (flags->ice_option != ICE_DEFAULT)
+		MEDIA_SET(receiver, ICE);
+	else if (!MEDIA_ISSET(receiver, INITIALIZED) && deflt)
+		MEDIA_SET(receiver, ICE);
+
+	if (!MEDIA_ISSET(receiver, ICE))
+		return;
+
+	if (flags->ice_lite_option == ICE_LITE_OFF || flags->ice_lite_option == ICE_LITE_BKW)
+		MEDIA_CLEAR(receiver, ICE_LITE_SELF);
+	else if (flags->ice_lite_option == ICE_LITE_FWD || flags->ice_lite_option == ICE_LITE_BOTH)
+		MEDIA_SET(receiver, ICE_LITE_SELF);
+
+	if (flags->trickle_ice)
+		MEDIA_SET(receiver, TRICKLE_ICE);
+	if (flags->ice2)
+		MEDIA_SET(receiver, ICE2);
+
+	// determine ICE roles
+	// ICE_CONTROLLING is from our POV, the other ICE flags are from peer's POV
+	if (MEDIA_ISSET(receiver, ICE_LITE_PEER) && !MEDIA_ISSET(receiver, ICE_LITE_SELF))
+		MEDIA_SET(receiver, ICE_CONTROLLING);
+	else if (!MEDIA_ISSET(receiver, INITIALIZED)) {
+		if (MEDIA_ISSET(receiver, ICE_LITE_SELF))
+			MEDIA_CLEAR(receiver, ICE_CONTROLLING);
+		else if (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)
+			MEDIA_SET(receiver, ICE_CONTROLLING);
+		else
+			MEDIA_CLEAR(receiver, ICE_CONTROLLING);
+	}
+}
+
+
+__attribute__((nonnull(1, 2, 3)))
+static void ice_passthrough(struct call_media *sender, struct call_media *receiver, const sdp_ng_flags *flags)
+{
+	if (flags->passthrough_on) {
+		ilog(LOG_DEBUG, "Enabling passthrough mode");
+		MEDIA_SET(sender, PASSTHRU);
+		MEDIA_SET(receiver, PASSTHRU);
+	}
+	else if (flags->passthrough_off) {
+		ilog(LOG_DEBUG, "Disabling passthrough mode");
+		MEDIA_CLEAR(sender, PASSTHRU);
+		MEDIA_CLEAR(receiver, PASSTHRU);
 	}
 
 	if (flags->ice_option != ICE_FORCE && flags->ice_option != ICE_DEFAULT) {
 		/* special case: if doing ICE on both sides and ice_force is not set, we cannot
 		 * be sure that media will pass through us, so we have to disable certain features */
-		if (MEDIA_ISSET(this, ICE) && MEDIA_ISSET(other, ICE)) {
-			ilog(LOG_DEBUG, "enabling passthrough mode");
-			MEDIA_SET(this, PASSTHRU);
-			MEDIA_SET(other, PASSTHRU);
+		if (MEDIA_ISSET(receiver, ICE) && MEDIA_ISSET(sender, ICE)) {
+			ilog(LOG_DEBUG, "Enabling passthrough mode");
+			MEDIA_SET(receiver, PASSTHRU);
+			MEDIA_SET(sender, PASSTHRU);
 			return;
 		}
 		// if this is an answer, may see our ICE offer being rejected. if the original offer
 		// wasn't forcing ICE, then we're only acting as a passthrough and so we must disable
 		// ICE on the remote side as well. we can use the presence of an ICE agent as a test
 		// to see whether ICE was originally forced or not.
-		if (flags->opmode == OP_ANSWER && !MEDIA_ISSET(other, ICE) && !this->ice_agent) {
-			MEDIA_CLEAR(this, ICE);
+		if (!op_is_offer(flags->opmode) && !MEDIA_ISSET(sender, ICE) && !receiver->ice_agent) {
+			MEDIA_CLEAR(receiver, ICE);
 			return;
-		}
-	}
-
-	if (flags->opmode == OP_OFFER) {
-		switch (flags->ice_lite_option) {
-			case ICE_LITE_OFF:
-				MEDIA_CLEAR(this, ICE_LITE_SELF);
-				MEDIA_CLEAR(other, ICE_LITE_SELF);
-				break;
-			case ICE_LITE_FWD:
-				MEDIA_SET(this, ICE_LITE_SELF);
-				MEDIA_CLEAR(other, ICE_LITE_SELF);
-				break;
-			case ICE_LITE_BKW:
-				MEDIA_CLEAR(this, ICE_LITE_SELF);
-				MEDIA_SET(other, ICE_LITE_SELF);
-				break;
-			case ICE_LITE_BOTH:
-				MEDIA_SET(this, ICE_LITE_SELF);
-				MEDIA_SET(other, ICE_LITE_SELF);
-				break;
-			default:
-				break;
-		}
-
-		if (flags->trickle_ice)
-			MEDIA_SET(this, TRICKLE_ICE);
-	}
-	else if (flags->opmode == OP_SUBSCRIBE_REQ) {
-		// leave source media (`other`) alone
-		switch (flags->ice_lite_option) {
-			case ICE_LITE_OFF:
-			case ICE_LITE_BKW:
-				MEDIA_CLEAR(this, ICE_LITE_SELF);
-				break;
-			case ICE_LITE_FWD:
-			case ICE_LITE_BOTH:
-				MEDIA_SET(this, ICE_LITE_SELF);
-				break;
-			default:
-				break;
-		}
-
-		if (flags->trickle_ice)
-			MEDIA_SET(this, TRICKLE_ICE);
-	}
-
-	/* determine roles (even if we don't actually do ICE) */
-	/* this = receiver, other = sender */
-	/* ICE_CONTROLLING is from our POV, the other ICE flags are from peer's POV */
-	if (MEDIA_ISSET(this, ICE_LITE_PEER) && !MEDIA_ISSET(this, ICE_LITE_SELF))
-		MEDIA_SET(this, ICE_CONTROLLING);
-	else if (!MEDIA_ISSET(this, INITIALIZED) || ice_restart) {
-		if (MEDIA_ISSET(this, ICE_LITE_SELF))
-			MEDIA_CLEAR(this, ICE_CONTROLLING);
-		else if (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ)
-			MEDIA_SET(this, ICE_CONTROLLING);
-		else
-			MEDIA_CLEAR(this, ICE_CONTROLLING);
-	}
-
-	if (flags->opmode == OP_OFFER) {
-		/* roles are reversed for the other side */
-		if (MEDIA_ISSET(other, ICE_LITE_PEER) && !MEDIA_ISSET(other, ICE_LITE_SELF))
-			MEDIA_SET(other, ICE_CONTROLLING);
-		else if (!MEDIA_ISSET(other, INITIALIZED) || ice_restart) {
-			if (MEDIA_ISSET(other, ICE_LITE_SELF))
-				MEDIA_CLEAR(other, ICE_CONTROLLING);
-			else if (flags->opmode == OP_OFFER)
-				MEDIA_CLEAR(other, ICE_CONTROLLING);
-			else
-				MEDIA_SET(other, ICE_CONTROLLING);
 		}
 	}
 }
@@ -1606,6 +1643,50 @@ static bool reorder_sdes_preferences(sdes_q *sdes_in, const str_q *offered_order
 	return ret;
 }
 
+/* "SDES-key-SUITE:KEY": use the given master key and salt (base64, as in a=crypto)
+ * instead of generated or copied ones */
+static void __sdes_keys(const sdp_ng_flags *flags, sdes_q *cpq) {
+	for (auto_iter(k, flags->sdes_keys.head); k; k = k->next) {
+		str b64 = *k->data, name;
+		if (!str_token(&name, &b64, ':') || !b64.len) {
+			ilogs(crypto, LOG_WARN, "Invalid SDES key '" STR_FORMAT "'", STR_FMT(k->data));
+			continue;
+		}
+		const struct crypto_suite *cs = crypto_find_suite(&name);
+		if (!cs) {
+			ilogs(crypto, LOG_WARN, "Unknown crypto suite '" STR_FORMAT "' in SDES key",
+					STR_FMT(&name));
+			continue;
+		}
+
+		/* the whole value is the key: at most its base64 padding may follow */
+		unsigned char buf[SRTP_MAX_MASTER_KEY_LEN + SRTP_MAX_MASTER_SALT_LEN];
+		str pad = b64;
+		str_shift(&pad, crypto_key_salt_b64_len(cs));
+		while (pad.len && pad.s[0] == '=')
+			str_shift(&pad, 1);
+		if (pad.len || !crypto_decode_key_salt(cs, &b64, buf)) {
+			ilogs(crypto, LOG_WARN, "Invalid SDES key for '%s', expected %u bytes in base64",
+					cs->name, cs->master_key_len + cs->master_salt_len);
+			continue;
+		}
+
+		for (__auto_type l = cpq->head; l; l = l->next) {
+			struct crypto_params_sdes *cps = l->data;
+			if (cps->params.crypto_suite != cs)
+				continue;
+			memcpy(cps->params.master_key, buf, cs->master_key_len);
+			memcpy(cps->params.master_salt, buf + cs->master_key_len, cs->master_salt_len);
+		}
+	}
+}
+
+
+static bool op_is_offer(enum ng_opmode op) {
+	return (op == OP_OFFER || op == OP_SUBSCRIBE_REQ || op == OP_CREATE);
+}
+
+
 /**
  *  Only generates SDES parameters for outgoing SDP, which is our media "out" direction.
  * `this` is the receiver of the message.
@@ -1627,8 +1708,7 @@ static void __generate_crypto(const sdp_ng_flags *flags, struct call_media *this
 	/* preferred crypto suites for the offerer - generated answer */
 	const str_q *offered_order = &flags->sdes_offerer_pref;
 
-	bool is_offer = (flags->opmode == OP_OFFER || flags->opmode == OP_SUBSCRIBE_REQ
-			|| flags->opmode == OP_CREATE);
+	bool is_offer = op_is_offer(flags->opmode);
 
 	if (!this->protocol || !this->protocol->srtp || MEDIA_ISSET(this, PASSTHRU)) {
 		crypto_params_sdes_queue_clear(cpq);
@@ -1658,8 +1738,6 @@ static void __generate_crypto(const sdp_ng_flags *flags, struct call_media *this
 		MEDIA_SET(this, SETUP_ACTIVE);
 	}
 	else {
-		if (flags->dtls_passive && MEDIA_ISSET(this, SETUP_PASSIVE))
-			MEDIA_CLEAR(this, SETUP_ACTIVE);
 		/* if we can be active, we will, otherwise we'll be passive */
 		if (MEDIA_ISSET(this, SETUP_ACTIVE))
 			MEDIA_CLEAR(this, SETUP_PASSIVE);
@@ -1926,6 +2004,8 @@ cps_match:
 		}
 	}
 
+	__sdes_keys(flags, cpq);
+
 skip_sdes:
 	if (is_offer) {
 		if (MEDIA_ISSET(this, DTLS) && !this->fp_hash_func && flags->dtls_fingerprint.len)
@@ -1985,35 +2065,54 @@ static void __sdes_accept(struct call_media *media, const sdp_ng_flags *flags) {
 	/* outgoing suites */
 	__auto_type l = media->sdes_out.head;
 
+	// to allow renumbering during a re-offer
+	struct crypto_params_sdes *maybe_renumber = NULL;
+
 	while (l) {
+		__auto_type next = l->next;
 		struct crypto_params_sdes *cps_out = l->data;
 		if (cps_out->params.crypto_suite != cps_in->params.crypto_suite)
-			goto del_next;
-		if (cps_out->tag != cps_in->tag)
-			goto del_next;
+			goto del_free_next;
+		if (cps_out->tag != cps_in->tag) {
+			if (op_is_offer(flags->opmode) && !maybe_renumber) {
+				maybe_renumber = cps_out;
+				goto del_next;
+			}
+			goto del_free_next;
+		}
 
 		/* this one's good */
-		l = l->next;
-		continue;
-del_next:
+		goto next;
+del_free_next:
 		/* mismatch, prune this one out */
 		crypto_params_sdes_free(cps_out);
-		__auto_type next = l->next;
+del_next:
 		t_queue_delete_link(&media->sdes_out, l);
+next:
 		l = next;
+	}
+
+	// if no match was found and this is a re-offer, we may
+	// be able to reuse an existing suite with a different tag
+	// to avoid a re-key
+	if (maybe_renumber) {
+		if (!media->sdes_out.length) {
+			maybe_renumber->tag = cps_in->tag;
+			t_queue_push_head(&media->sdes_out, maybe_renumber);
+		}
+		else
+			crypto_params_sdes_free(maybe_renumber);
+
 	}
 }
 
 
 static void __disable_streams(struct call_media *media, unsigned int num_ports) {
-	struct packet_stream *ps;
-
 	media->endpoint_map = NULL;
 
 	__num_media_streams(media, num_ports);
 
-	for (__auto_type l = media->streams.head; l; l = l->next) {
-		ps = l->data;
+	IQUEUE_FOREACH(&media->streams, ps) {
 		t_queue_clear(&ps->sfds);
 		ps->selected_sfd = NULL;
 	}
@@ -2090,14 +2189,14 @@ static void __rtcp_mux_logic(sdp_ng_flags *flags, struct call_media *media,
 }
 
 static void __dtls_restart(struct call_media *m) {
-	struct packet_stream *ps;
 
-	for (__auto_type l = m->streams.head; l; l = l->next) {
-		ps = l->data;
+	IQUEUE_FOREACH(&m->streams, ps) {
 		PS_CLEAR(ps, FINGERPRINT_VERIFIED);
 		dtls_shutdown(ps);
 		__init_stream(ps);
 	}
+
+	call_media_reset_crypto_roc(m);
 }
 
 static void __fingerprint_changed(struct call_media *m) {
@@ -2178,7 +2277,7 @@ get:
 // process received a=setup and related attributes
 __attribute__((nonnull(1, 2, 3)))
 static void __dtls_logic(const sdp_ng_flags *flags,
-		struct call_media *other_media, struct stream_params *sp)
+		struct call_media *other_media, const struct stream_params *sp)
 {
 	uint64_t tmp;
 
@@ -2199,17 +2298,21 @@ static void __dtls_logic(const sdp_ng_flags *flags,
 		MEDIA_CLEAR(other_media, SETUP_PASSIVE);
 	}
 
-	/* Special case: if this is an offer and actpass is being offered (as it should),
-	 * we would normally choose to be active. However, if this is a reinvite and we
-	 * were passive previously, we should retain this role. */
+	// resolve setup=actpass for offers
 	if ((flags->opmode == OP_OFFER || flags->opmode == OP_PUBLISH)
-			&& MEDIA_ARESET2(other_media, SETUP_ACTIVE, SETUP_PASSIVE)
-			&& (tmp & (MEDIA_FLAG_SETUP_ACTIVE | MEDIA_FLAG_SETUP_PASSIVE))
+			&& MEDIA_ARESET2(other_media, SETUP_ACTIVE, SETUP_PASSIVE))
+	{
+		// if passive mode is requested, honour it
+		if (flags->dtls_passive)
+			MEDIA_CLEAR(other_media, SETUP_ACTIVE);
+		// if we were previously passive, retain that role
+		else if ((tmp & (MEDIA_FLAG_SETUP_ACTIVE | MEDIA_FLAG_SETUP_PASSIVE))
 			== MEDIA_FLAG_SETUP_PASSIVE)
-		MEDIA_CLEAR(other_media, SETUP_ACTIVE);
-	/* if passive mode is requested, honour it if we can */
-	if (flags->dtls_reverse_passive && MEDIA_ISSET(other_media, SETUP_PASSIVE))
-		MEDIA_CLEAR(other_media, SETUP_ACTIVE);
+			MEDIA_CLEAR(other_media, SETUP_ACTIVE);
+		// in all other cases: we are active
+		else
+			MEDIA_CLEAR(other_media, SETUP_PASSIVE);
+	}
 
 	// restart DTLS?
 	if (memcmp(&other_media->fingerprint, &sp->fingerprint, sizeof(sp->fingerprint))) {
@@ -2231,7 +2334,7 @@ static void __dtls_logic(const sdp_ng_flags *flags,
 		}
 	}
 
-	other_media->tls_id = call_str_cpy(&sp->tls_id);
+	memory_arena_str_cpy_free(&other_media->tls_id, &sp->tls_id);
 
 	MEDIA_CLEAR(other_media, DTLS);
 	if (MEDIA_ISSET2(other_media, SETUP_PASSIVE, SETUP_ACTIVE)
@@ -2241,18 +2344,18 @@ static void __dtls_logic(const sdp_ng_flags *flags,
 
 
 static void __ice_init(struct call_media *media) {
-	if (MEDIA_ISSET(media, PASSTHRU)) {
+	if (!MEDIA_ISSET(media, ICE) || MEDIA_ISSET(media, PASSTHRU)) {
+		/* for the ice part: not doing ICE anymore with this peer,
+		 * discard this agent, so that ice offered again later starts afresh */
 		ice_shutdown(&media->ice_agent);
 		return;
 	}
-	if (!MEDIA_ISSET(media, ICE)) /* don't init new ICE agent but leave it running if there is one */
-		return;
 
 	ice_agent_init(&media->ice_agent, media);
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_loop_protect(struct stream_params *sp, struct call_media *media) {
+static void media_loop_protect(const struct stream_params *sp, struct call_media *media) {
 	struct intf_address intf_addr;
 
 	/* check if the advertised endpoint is one of our own addresses. this can
@@ -2268,29 +2371,38 @@ static void media_loop_protect(struct stream_params *sp, struct call_media *medi
 	intf_addr.addr = sp->rtp_endpoint.address;
 	if (!intf_addr.addr.family) // dummy/empty address
 		return;
-	if (!is_local_endpoint(&intf_addr, sp->rtp_endpoint.port))
+	if (!is_local_endpoint(&intf_addr, sp->rtp_endpoint.port)) {
+		if (MEDIA_ISSET(media, LOOP_CHECK))
+			ilog(LOG_DEBUG, "Remote endpoint is no longer local, disabling loop checking");
+		MEDIA_CLEAR(media, LOOP_CHECK);
 		return;
+	}
 
+#if RTP_LOOP_PROTECT
 	ilog(LOG_DEBUG, "Detected local endpoint advertised by remote client, "
 			"enabling loop checking");
 
 	MEDIA_SET(media, LOOP_CHECK);
+#else
+	ilog(LOG_DEBUG | LOG_FLAG_LIMIT, "Detected local endpoint advertised by remote client, "
+			"but loop checking is not available");
+#endif
 }
 
 static void generate_mid(struct call_media *media, unsigned int idx) {
 	char buf[64];
 	snprintf(buf, sizeof(buf), "%u", idx);
-	media->media_id = call_str_cpy_c(buf);
+	memory_arena_str_cpy_c_free(&media->media_id, buf);
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_update_media_id(struct call_media *media, struct stream_params *sp) {
+static void media_update_media_id(struct call_media *media, const struct stream_params *sp) {
 	struct call_monologue *ml = media->monologue;
 
 	if (!media->media_id.len) {
 		// incoming side: we copy what we received
 		if (sp->media_id.len)
-			media->media_id = call_str_cpy(&sp->media_id);
+			memory_arena_str_cpy_free(&media->media_id, &sp->media_id);
 		if (media->media_id.s)
 			t_hash_table_insert(ml->media_ids, &media->media_id,
 					media);
@@ -2302,7 +2414,7 @@ static void media_update_media_id(struct call_media *media, struct stream_params
 			if (str_cmp_str(&media->media_id, &sp->media_id)) {
 				// mismatch - update
 				t_hash_table_remove(ml->media_ids, &media->media_id);
-				media->media_id = call_str_cpy(&sp->media_id);
+				memory_arena_str_cpy_free(&media->media_id, &sp->media_id);
 				t_hash_table_insert(ml->media_ids, &media->media_id,
 						media);
 			}
@@ -2314,7 +2426,7 @@ static void media_update_media_id(struct call_media *media, struct stream_params
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_answer_media_id(struct call_media *media, struct stream_params *sp) {
+static void media_answer_media_id(struct call_media *media, const struct stream_params *sp) {
 	if (!sp->media_id.len)
 		return;
 
@@ -2354,7 +2466,7 @@ static void media_copy_media_id(struct call_media *media, struct call_media *oth
 
 	// outgoing side: we copy from the other side
 	if (other_media->media_id.len)
-		media->media_id = call_str_cpy(&other_media->media_id);
+		memory_arena_str_cpy_free(&media->media_id, &other_media->media_id);
 
 	media_gen_media_id(media, flags);
 }
@@ -2368,22 +2480,22 @@ static void __t38_reset(struct call_media *media, struct call_media *other_media
 
 	media->protocol = other_media->protocol;
 	media->type_id = other_media->type_id;
-	media->type = call_str_cpy(&other_media->type);
-	media->format_str = call_str_cpy(&other_media->format_str);
+	memory_arena_str_cpy_free(&media->type, &other_media->type);
+	memory_arena_str_cpy_free(&media->format_str, &other_media->format_str);
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_update_protocol(struct call_media *media, struct stream_params *sp) {
-	media->protocol_str = call_str_cpy(&sp->protocol_str);
+static void media_update_protocol(struct call_media *media, const struct stream_params *sp) {
+	memory_arena_str_cpy_free(&media->protocol_str, &sp->protocol_str);
 	media->protocol = sp->protocol;
 }
 
 __attribute__((nonnull(1, 2, 3, 4)))
 static void media_set_protocol(struct call_media *media, struct call_media *other_media,
-		struct stream_params *sp, sdp_ng_flags *flags)
+		const struct stream_params *sp, const sdp_ng_flags *flags)
 {
 	/* deduct protocol from stream parameters received */
-	other_media->protocol_str = call_str_cpy(&sp->protocol_str);
+	memory_arena_str_cpy_free(&other_media->protocol_str, &sp->protocol_str);
 
 	if (other_media->protocol != sp->protocol) {
 		other_media->protocol = sp->protocol;
@@ -2423,7 +2535,7 @@ static void media_set_protocol(struct call_media *media, struct call_media *othe
 		media->protocol = other_media->protocol;
 
 	if (!media->protocol_str.s)
-		media->protocol_str = call_str_cpy(&other_media->protocol_str);
+		memory_arena_str_cpy_free(&media->protocol_str, &other_media->protocol_str);
 
 	// handler overrides requested by the user
 
@@ -2448,7 +2560,7 @@ static void media_set_protocol(struct call_media *media, struct call_media *othe
 		if (!media->protocol)
 			media->protocol = &transport_protocols[PROTO_RTP_AVP];
 		media->type_id = MT_AUDIO;
-		media->type = call_str_cpy_c("audio");
+		memory_arena_str_cpy_c_free(&media->type, "audio");
 		return;
 	}
 
@@ -2458,8 +2570,8 @@ static void media_set_protocol(struct call_media *media, struct call_media *othe
 	{
 		media->protocol = &transport_protocols[PROTO_UDPTL];
 		media->type_id = MT_IMAGE;
-		media->type = call_str_cpy_c("image");
-		media->format_str = call_str_cpy_c("t38");
+		memory_arena_str_cpy_c_free(&media->type, "image");
+		memory_arena_str_cpy_c_free(&media->format_str, "t38");
 		return;
 	}
 
@@ -2492,7 +2604,8 @@ static void codecs_offer(struct call_media *receiver, struct call_media *sender,
 				.codec_set = flags->codec_set,
 				.allow_asymmetric = !!flags->allow_asymmetric_codecs);
 	codec_store_strip(&sender->codecs, &flags->codec_ignore, flags->codec_except);
-	codec_store_check_empty(&sender->codecs, &sp->codecs, flags);
+	if (sp->rtp_endpoint.port != 0)
+		codec_store_check_empty(&sender->codecs, &sp->codecs, flags);
 	codec_store_accept(&sender->codecs, &flags->codec_accept, NULL);
 	codec_store_accept(&sender->codecs, &flags->codec_consume, &sp->codecs);
 	codec_store_track(&sender->codecs, &flags->codec_mask);
@@ -2525,7 +2638,8 @@ static void codecs_offer(struct call_media *receiver, struct call_media *sender,
 	codec_store_strip(&receiver->codecs, &flags->codec_mask, flags->codec_except);
 	codec_store_offer(&receiver->codecs, &flags->codec_offer, &sp->codecs);
 	codec_store_transcode(&receiver->codecs, &flags->codec_transcode, &sp->codecs);
-	codec_store_check_empty(&receiver->codecs, &sp->codecs, flags);
+	if (sp->rtp_endpoint.port != 0)
+		codec_store_check_empty(&receiver->codecs, &sp->codecs, flags);
 	codec_store_synthesise(&receiver->codecs, &sender->codecs);
 
 	// update supp codecs based on actions so far
@@ -2581,7 +2695,8 @@ static void codecs_answer(struct call_media *receiver, struct call_media *sender
 				.allow_asymmetric = !!flags->allow_asymmetric_codecs);
 	codec_store_strip(&sender->codecs, &flags->codec_strip, flags->codec_except);
 	codec_store_offer(&sender->codecs, &flags->codec_offer, &sp->codecs);
-	codec_store_check_empty(&sender->codecs, &sp->codecs, flags);
+	if (sp->rtp_endpoint.port != 0)
+		codec_store_check_empty(&sender->codecs, &sp->codecs, flags);
 
 	// restore list of originally offered codecs
 	codec_store_copy(&receiver->codecs, &receiver->offered_codecs);
@@ -2637,8 +2752,8 @@ static void monologue_media_start(struct call_monologue *ml) {
 		if (!media)
 			continue;
 
-		for (__auto_type l = media->streams.head; l; l = l->next)
-			__init_stream(l->data);
+		IQUEUE_FOREACH(&media->streams, ps)
+			__init_stream(ps);
 
 		if (media->bundle && media->bundle != media && MEDIA_ISSET(media, BUNDLE_ONLY))
 			continue;
@@ -2651,7 +2766,7 @@ static void monologue_media_start(struct call_monologue *ml) {
 /* called with call->master_lock held in W */
 __attribute__((nonnull(1)))
 static void __update_init_subscribers(struct call_media *media, struct stream_params *sp,
-		sdp_ng_flags *flags, enum ng_opmode opmode, unsigned int iter)
+		const sdp_ng_flags *flags, enum ng_opmode opmode, unsigned int iter)
 {
 	if (media->update_iter == iter)
 		return;
@@ -2700,9 +2815,8 @@ static void __update_init_subscribers(struct call_media *media, struct stream_pa
 		mqtt_timer_start(&media->mqtt_timer, media->call, media);
 }
 
-__attribute__((nonnull(1)))
-static void update_init_subscribers(struct call_media *media, struct stream_params *sp,
-		sdp_ng_flags *flags, enum ng_opmode opmode)
+void update_init_subscribers(struct call_media *media, struct stream_params *sp,
+		const sdp_ng_flags *flags, enum ng_opmode opmode)
 {
 	__update_init_subscribers(media, sp, flags, opmode, ++media->call->update_iter);
 }
@@ -2745,6 +2859,8 @@ static void __call_monologue_init_from_flags(struct call_monologue *ml, struct c
 
 	call->last_signal_us = rtpe_now;
 	call->deleted_us = 0;
+	if (flags->force_strip_extmap)
+		CALL_SET(call, FORCE_STRIP_EXTMAP);
 	call->media_rec_slots = (flags->media_rec_slots > 0 && call->media_rec_slots == 0)
 								? flags->media_rec_slots
 								: call->media_rec_slots;
@@ -2763,50 +2879,47 @@ static void __call_monologue_init_from_flags(struct call_monologue *ml, struct c
 	if (flags->moh_zero_connection)
 		ML_SET(ml, MOH_ZEROCONN);
 	if (flags->moh_blob.len)
-		ml->moh_blob = call_str_cpy(&flags->moh_blob);
+		memory_arena_str_cpy_free(&ml->moh_blob, &flags->moh_blob);
 	if (flags->moh_file.len)
-		ml->moh_file = call_str_cpy(&flags->moh_file);
+		memory_arena_str_cpy_free(&ml->moh_file, &flags->moh_file);
 	if (flags->moh_db_id > 0)
 		/* only set when defined by flags, must be kept then for future offer/answer exchanges */
 		ml->moh_db_id = flags->moh_db_id;
 
 	/* consume sdp session parts */
+	/* origin (name, version etc.) */
+	if (flags->session_sdp_orig.parsed)
+		sdp_orig_dup(&ml->sdp_orig_in, &flags->session_sdp_orig);
+
+	/* sdp session name */
+	if (flags->session_sdp_name.len &&
+		(!ml->sdp_session_name.len || /* if not set yet */
+		(ml->sdp_session_name.len && !flags->replace_sess_name))) /* replace_sess_name = do not replace if possible*/
 	{
-		/* origin (name, version etc.) */
-		if (flags->session_sdp_orig.parsed) {
-			ml->sdp_orig_in = sdp_orig_dup(&flags->session_sdp_orig);
-		}
-
-		/* sdp session name */
-		if (flags->session_sdp_name.len &&
-			(!ml->sdp_session_name.len || /* if not set yet */
-			(ml->sdp_session_name.len && !flags->replace_sess_name))) /* replace_sess_name = do not replace if possible*/
-		{
-			ml->sdp_session_name = call_str_cpy(&flags->session_sdp_name);
-		}
-		ml->sdp_session_timing = call_str_cpy(&flags->session_timing);
-		/* sdp bandwidth per session level
-		 * 0 value is supported (e.g. b=RR:0 and b=RS:0), to be able to disable rtcp */
-		ml->sdp_session_bandwidth.as = flags->session_bandwidth.as;
-		ml->sdp_session_bandwidth.rr = flags->session_bandwidth.rr;
-		ml->sdp_session_bandwidth.rs = flags->session_bandwidth.rs;
-		ml->sdp_session_bandwidth.ct = flags->session_bandwidth.ct;
-		ml->sdp_session_bandwidth.tias = flags->session_bandwidth.tias;
-
-		t_queue_clear(&ml->groups_other);
-		for (__auto_type ll = flags->groups_other.head; ll; ll = ll->next)
-			t_queue_push_tail(&ml->groups_other, call_str_dup(ll->data));
-
-		if (t_hash_table_is_set(flags->bundles) && flags->bundle_accept)
-			ML_SET(ml, BUNDLE);
-		else if (flags->bundle_reject)
-			ML_CLEAR(ml, BUNDLE);
-
-		ml->sdp_session_uri = call_str_cpy(&flags->session_uri);
-		ml->sdp_session_email = call_str_cpy(&flags->session_email);
-		ml->sdp_session_phone = call_str_cpy(&flags->session_phone);
-		ml->sdp_session_information = call_str_cpy(&flags->session_information);
+		memory_arena_str_cpy_free(&ml->sdp_session_name, &flags->session_sdp_name);
 	}
+	memory_arena_str_cpy_free(&ml->sdp_session_timing, &flags->session_timing);
+	/* sdp bandwidth per session level
+	 * 0 value is supported (e.g. b=RR:0 and b=RS:0), to be able to disable rtcp */
+	ml->sdp_session_bandwidth.as = flags->session_bandwidth.as;
+	ml->sdp_session_bandwidth.rr = flags->session_bandwidth.rr;
+	ml->sdp_session_bandwidth.rs = flags->session_bandwidth.rs;
+	ml->sdp_session_bandwidth.ct = flags->session_bandwidth.ct;
+	ml->sdp_session_bandwidth.tias = flags->session_bandwidth.tias;
+
+	t_queue_clear_full(&ml->groups_other, memory_arena_str_dup_free_lw);
+	for (__auto_type ll = flags->groups_other.head; ll; ll = ll->next)
+		t_queue_push_tail(&ml->groups_other, memory_arena_str_dup_lw(ll->data));
+
+	if (t_hash_table_is_set(flags->bundles) && flags->bundle_accept)
+		ML_SET(ml, BUNDLE);
+	else if (flags->bundle_reject)
+		ML_CLEAR(ml, BUNDLE);
+
+	memory_arena_str_cpy_free(&ml->sdp_session_uri, &flags->session_uri);
+	memory_arena_str_cpy_free(&ml->sdp_session_email, &flags->session_email);
+	memory_arena_str_cpy_free(&ml->sdp_session_phone, &flags->session_phone);
+	memory_arena_str_cpy_free(&ml->sdp_session_information, &flags->session_information);
 
 	// reset offer ipv4/ipv6/mixed media stats
 	if (flags->opmode == OP_OFFER) {
@@ -2824,7 +2937,8 @@ static void __call_monologue_init_from_flags(struct call_monologue *ml, struct c
 	__tos_change(call, flags);
 
 	if (flags->label.s) {
-		ml->label = call_str_cpy(&flags->label);
+		t_hash_table_remove(call->labels, &ml->label);
+		memory_arena_str_cpy_free(&ml->label, &flags->label);
 		t_hash_table_replace(call->labels, &ml->label, ml);
 	}
 
@@ -2855,16 +2969,17 @@ static void __call_monologue_init_from_flags(struct call_monologue *ml, struct c
 				.blob = flags->blob,
 				.db_id = flags->db_id,
 			);
-		media_player_new(&ml->rec_player, ml, NULL, &opts);
 
-		if (!media_player_add(ml->rec_player, opts))
-			ilog(LOG_WARN, "Failed to add media player for recording announcement");
+		const char *err = call_play_media_for_ml(ml, MP_REC, &opts, NULL);
+
+		if (err)
+			ilog(LOG_WARN, "Failed to add media player for recording announcement (%s)", err);
 	}
 #endif
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_set_siprec_label(struct call_media *media, sdp_ng_flags *flags, unsigned int id)
+static void media_set_siprec_label(struct call_media *media, const sdp_ng_flags *flags, unsigned int id)
 {
 	if (!flags->siprec)
 		return;
@@ -2874,16 +2989,16 @@ static void media_set_siprec_label(struct call_media *media, sdp_ng_flags *flags
 
 	char buf[64];
 	snprintf(buf, sizeof(buf), "%u", id);
-	media->label = call_str_cpy_c(buf);
+	memory_arena_str_cpy_c_free(&media->label, buf);
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_update_label(struct call_media *media, sdp_ng_flags *flags, const str *label)
+static void media_update_label(struct call_media *media, const sdp_ng_flags *flags, const str *label)
 {
 	if (flags->siprec) // we generate our own
 		return;
 
-	media->label = call_str_cpy(label);
+	memory_arena_str_cpy_free(&media->label, label);
 }
 
 __attribute__((nonnull(1)))
@@ -3000,7 +3115,7 @@ static void media_init_extmap(struct call_media *media, struct rtp_extension *ex
 }
 
 __attribute__((nonnull(1, 2)))
-static bool media_extmap_strip(const str *name, const struct sdp_ng_flags *flags) {
+static bool media_extmap_strip(const str *name, const sdp_ng_flags *flags) {
 	if (t_hash_table_is_set(flags->rtpext_strip)) {
 		if (t_hash_table_lookup(flags->rtpext_strip, STR_PTR("all")))
 			return false;
@@ -3011,7 +3126,7 @@ static bool media_extmap_strip(const str *name, const struct sdp_ng_flags *flags
 }
 
 __attribute__((nonnull(1, 2)))
-static bool media_extmap_strip_mask(const str *name, const struct sdp_ng_flags *flags) {
+static bool media_extmap_strip_mask(const str *name, const sdp_ng_flags *flags) {
 	if (!media_extmap_strip(name, flags))
 		return false;
 	if (t_hash_table_is_set(flags->rtpext_mask)) {
@@ -3024,7 +3139,7 @@ static bool media_extmap_strip_mask(const str *name, const struct sdp_ng_flags *
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_extmap_accept(struct rtp_extension *ext, const struct sdp_ng_flags *flags) {
+static void media_extmap_accept(struct rtp_extension *ext, const sdp_ng_flags *flags) {
 	if (flags->bundle_accept && ext->handler.id == RTP_EXT_MID) {
 		ext->accepted = true;
 		return;
@@ -3039,8 +3154,8 @@ static void media_extmap_accept(struct rtp_extension *ext, const struct sdp_ng_f
 
 __attribute__((nonnull(1, 2, 4)))
 static void media_update_extmap(struct call_media *media, struct stream_params *sp,
-		void (*manip)(struct rtp_extension *, const struct sdp_ng_flags *),
-		const struct sdp_ng_flags *flags)
+		void (*manip)(struct rtp_extension *, const sdp_ng_flags *),
+		const sdp_ng_flags *flags)
 {
 	extmap_ht orig;
 	media_reset_extmap(media, NULL, &orig);
@@ -3086,7 +3201,7 @@ static bool media_extmap_exclude_accepted(struct rtp_extension *ext) {
 
 __attribute__((nonnull(1, 2, 4)))
 static void media_set_extmap(struct call_media *media, const extmap_q *emq,
-		bool (*manip)(const str *, const struct sdp_ng_flags *), const struct sdp_ng_flags *flags)
+		bool (*manip)(const str *, const sdp_ng_flags *), const sdp_ng_flags *flags)
 {
 	media_reset_extmap(media, media_extmap_exclude_accepted, NULL);
 
@@ -3111,17 +3226,22 @@ static void media_set_extmap(struct call_media *media, const extmap_q *emq,
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_set_audio_player(struct call_media *media, sdp_ng_flags *flags) {
-	if (flags->audio_player == AP_FORCE || rtpe_config.use_audio_player == UAP_ALWAYS)
+static void media_set_audio_player(struct call_media *media, const sdp_ng_flags *flags) {
+	if (flags->audio_player == AP_FORCE || rtpe_config.use_audio_player == UAP_ALWAYS) {
 		MEDIA_SET(media, AUDIO_PLAYER);
+		MEDIA_CLEAR(media, AUDIO_PLAYER_IMPLICIT);
+	}
 	else if (flags->audio_player == AP_OFF)
 		MEDIA_CLEAR(media, AUDIO_PLAYER);
 }
 
 static void media_make_audio_player(struct call_media *media, rtp_payload_type *pref_dest_codec,
-		sdp_ng_flags *flags)
+		const sdp_ng_flags *flags)
 {
 	if (!MEDIA_ARESET2(media, AUDIO_PLAYER, SEND))
+		return;
+
+	if (media->type_id != MT_AUDIO)
 		return;
 
 	audio_player_setup(media, pref_dest_codec, rtpe_config.audio_buffer_length,
@@ -3131,7 +3251,7 @@ static void media_make_audio_player(struct call_media *media, rtp_payload_type *
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_init_from_flags(struct call_media *media, sdp_ng_flags *flags) {
+static void media_init_from_flags(struct call_media *media, const sdp_ng_flags *flags) {
 	if (flags->opmode == OP_OFFER && flags->reset) {
 		MEDIA_CLEAR(media, INITIALIZED);
 		if (media->ice_agent)
@@ -3145,10 +3265,15 @@ static void media_init_from_flags(struct call_media *media, sdp_ng_flags *flags)
 
 	if (flags->recrypt)
 		MEDIA_SET(media, RECRYPT);
+
+	if (flags->fixed_egress_ssrc) {
+		while (!media->fixed_egress_ssrc)
+			media->fixed_egress_ssrc = ssl_random();
+	}
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_set_echo(struct call_media *media, sdp_ng_flags *flags) {
+static void media_set_echo(struct call_media *media, const sdp_ng_flags *flags) {
 	switch (flags->media_echo) {
 		case MEO_FWD:
 			MEDIA_SET(media, BLACKHOLE);
@@ -3171,7 +3296,7 @@ static void media_set_echo(struct call_media *media, sdp_ng_flags *flags) {
 }
 
 __attribute__((nonnull(1, 2)))
-static void media_set_echo_reverse(struct call_media *media, sdp_ng_flags *flags) {
+static void media_set_echo_reverse(struct call_media *media, const sdp_ng_flags *flags) {
 	switch (flags->media_echo) {
 		case MEO_FWD:
 			MEDIA_SET(media, ECHO);
@@ -3194,14 +3319,14 @@ static void media_set_echo_reverse(struct call_media *media, sdp_ng_flags *flags
 }
 
 __attribute__((nonnull(1, 2)))
-static bool media_update_type(struct call_media *media, struct stream_params *sp) {
+static bool media_update_type(struct call_media *media, const struct stream_params *sp) {
 	// is the media type still the same?
 	if (!str_cmp_str(&media->type, &sp->type))
 		return false;
 
 	ilog(LOG_DEBUG, "Updating media type from '" STR_FORMAT "' to '" STR_FORMAT "'",
 			STR_FMT(&media->type), STR_FMT(&sp->type));
-	media->type = call_str_cpy(&sp->type);
+	memory_arena_str_cpy_free(&media->type, &sp->type);
 	media->type_id = codec_get_type(&media->type);
 
 	return true;
@@ -3209,9 +3334,10 @@ static bool media_update_type(struct call_media *media, struct stream_params *sp
 
 __attribute__((nonnull(1, 2)))
 static void media_copy_type(struct call_media *dst, struct call_media *src) {
-	dst->type = call_str_cpy(&src->type);
+	memory_arena_str_cpy_free(&dst->type, &src->type);
 	dst->type_id = src->type_id;
 }
+
 
 __attribute__((nonnull(1, 2)))
 static void media_update_flags(struct call_media *media, struct stream_params *sp) {
@@ -3225,14 +3351,14 @@ static void media_update_flags(struct call_media *media, struct stream_params *s
 	/* copy parameters advertised by the sender of this message */
 	bf_copy_same(&media->media_flags, &sp->sp_flags,
 			SHARED_FLAG_RTCP_MUX | SHARED_FLAG_ASYMMETRIC | SHARED_FLAG_UNIDIRECTIONAL |
-			SHARED_FLAG_ICE | SHARED_FLAG_TRICKLE_ICE | SHARED_FLAG_ICE_LITE_PEER |
-			SHARED_FLAG_END_OF_CANDIDATES | SHARED_FLAG_EXTMAP_SHORT |
+			SHARED_FLAG_EXTMAP_SHORT |
 			SHARED_FLAG_RTCP_FB | SHARED_FLAG_LEGACY_OSRTP | SHARED_FLAG_LEGACY_OSRTP_REV);
 }
 
+
 __attribute__((nonnull(1, 2, 3)))
 static void media_set_address_family(struct call_media *media, struct call_media *src,
-		struct sdp_ng_flags *flags)
+		const sdp_ng_flags *flags)
 {
 	/* for outgoing SDP, use "direction"/DF or default to what was offered */
 	if (!media->desired_family || !MEDIA_ISSET(media, ICE)) {
@@ -3243,8 +3369,9 @@ static void media_set_address_family(struct call_media *media, struct call_media
 	}
 }
 
+
 __attribute__((nonnull(1, 2, 3)))
-static void media_update_crypto(struct call_media *media, struct stream_params *sp, sdp_ng_flags *flags) {
+static void media_update_crypto(struct call_media *media, struct stream_params *sp, const sdp_ng_flags *flags) {
 	if (!sp->rtp_endpoint.port)
 		return;
 
@@ -3273,13 +3400,13 @@ static void media_update_attrs(struct call_media *media, struct stream_params *s
 
 	/* bandwidth */
 	media->sdp_media_bandwidth = sp->media_session_bandwidth;
-	media->sdp_information = call_str_cpy(&sp->sdp_information);
+	memory_arena_str_cpy_free(&media->sdp_information, &sp->sdp_information);
 }
 
 __attribute__((nonnull(1, 2)))
 static void media_update_format(struct call_media *media, struct stream_params *sp) {
 	if (str_cmp_str(&media->format_str, &sp->format_str))
-		media->format_str = call_str_cpy(&sp->format_str);
+		memory_arena_str_cpy_free(&media->format_str, &sp->format_str);
 }
 
 __attribute__((nonnull(1, 2)))
@@ -3289,7 +3416,7 @@ static void media_copy_format(struct call_media *media, struct call_media *src) 
 
 	// update opposite side format string only if protocols match
 	if (media->protocol == src->protocol)
-		media->format_str = call_str_cpy(&src->format_str);
+		memory_arena_str_cpy_free(&media->format_str, &src->format_str);
 }
 
 __attribute__((nonnull(1, 2)))
@@ -3308,7 +3435,7 @@ static void media_set_ptime(struct call_media *media, struct stream_params *sp, 
 }
 
 
-unsigned int proto_num_ports(unsigned int sp_ports, struct call_media *media, sdp_ng_flags *flags,
+unsigned int proto_num_ports(unsigned int sp_ports, struct call_media *media, const sdp_ng_flags *flags,
 		bool allow_offer_split)
 {
 	if (sp_ports == 0)
@@ -3335,25 +3462,18 @@ unsigned int proto_num_ports(unsigned int sp_ports, struct call_media *media, sd
 static bool __sub_is_transcoding(const struct media_subscription *ms) {
 	return ms->attrs.transcoding ? true : false;
 }
-/**
- * Set transcoding flag if any media flows are transcoding, otherwise unset it.
- */
-static void media_update_transcoding_flag(struct call_media *media) {
-	if (!media)
-		return;
 
-	MEDIA_CLEAR(media, TRANSCODING);
-
-	if (i_queue_find(&media->media_subscribers, __sub_is_transcoding))
-		MEDIA_SET(media, TRANSCODING);
+bool call_media_is_transcoding(const struct call_media *m) {
+	return i_queue_find(&m->media_subscribers, __sub_is_transcoding) ? true : false;
 }
+
 
 /**
  * For handling sdp media level manipulations (media sessions remove).
  * This function just adds a fictitious media for this side, pretending it had 0 port.
  */
 static struct call_media *monologue_add_zero_media(struct call_monologue *sender_ml, struct stream_params *sp,
-	unsigned int *num_ports_other, sdp_ng_flags *flags, str_ht tracker)
+	unsigned int *num_ports_other, const sdp_ng_flags *flags, str_ht tracker)
 {
 	struct call_media *sender_media = NULL;
 	sp->rtp_endpoint.port = 0; /* pretend it was a zero stream */
@@ -3378,9 +3498,9 @@ static struct call_media *monologue_add_zero_media(struct call_monologue *sender
 
 struct packet_stream *get_media_component(struct call_media *media, unsigned int component) {
 	// XXX maybe turn into array?
-	for (__auto_type l = media->streams.head; l; l = l->next) {
-		if (l->data->component == component)
-			return l->data;
+	IQUEUE_FOREACH(&media->streams, ps) {
+		if (ps->component == component)
+			return ps;
 	}
 	return NULL;
 }
@@ -3528,25 +3648,24 @@ static void monologue_bundle_set_fds(struct call_monologue *ml) {
 		if (media->ice_agent)
 			ice_shutdown(&media->ice_agent);
 
-		__auto_type msl = media->streams.head;
-		__auto_type bsl = bundle->streams.head;
+		__auto_type ms = media->streams.head;
+		__auto_type bs = bundle->streams.head;
 
-		while (msl) {
-			__auto_type ms = msl->data;
-			__auto_type bs = bsl->data;
-
+		while (ms) {
 			dtls_shutdown(ms);
 
 			// XXX close sockets that are not needed?
-			t_queue_clear(&ms->sfds);
+			t_queue_clear_full(&ms->sfds, stream_fd_dec);
 
-			for (__auto_type sl = bs->sfds.head; sl; sl = sl->next)
+			for (__auto_type sl = bs->sfds.head; sl; sl = sl->next) {
+				stream_fd_inc(sl->data);
 				t_queue_push_tail(&ms->sfds, sl->data);
+			}
 
 			ms->selected_sfd = bs->selected_sfd;
 
-			msl = msl->next;
-			bsl = bsl->next;
+			ms = IQUEUE_NEXT(&media->streams, ms);
+			bs = IQUEUE_NEXT(&bundle->streams, bs);
 		}
 	}
 }
@@ -3576,8 +3695,7 @@ static void monologue_bundle_set_sinks(struct call_monologue *ml) {
 		__auto_type media = ml->medias->pdata[i];
 		if (!media)
 			continue;
-		for (__auto_type l = media->streams.head; l; l = l->next) {
-			__auto_type ps = l->data;
+		IQUEUE_FOREACH(&media->streams, ps) {
 			monologue_bundle_set_sink_handlers(&ps->rtp_sinks);
 			monologue_bundle_set_sink_handlers(&ps->rtcp_sinks);
 			monologue_bundle_set_sink_handlers(&ps->rtp_mirrors);
@@ -3653,8 +3771,8 @@ static void monologue_bundle_mid(struct call_monologue *ml) {
 }
 
 __attribute__((nonnull(1, 2)))
-static void monologue_bundle_offer(struct call_monologue *ml, sdp_ng_flags *flags) {
-	if (!flags->bundle_offer || flags->opmode != OP_OFFER)
+static void monologue_bundle_offer(struct call_monologue *ml, const sdp_ng_flags *flags) {
+	if (!flags->bundle_offer)
 		return;
 
 	ML_SET(ml, BUNDLE);
@@ -3702,7 +3820,7 @@ static void monologue_bundle_offer(struct call_monologue *ml, sdp_ng_flags *flag
 }
 
 __attribute__((nonnull(1, 2)))
-static void monologue_bundle_accept(struct call_monologue *ml, sdp_ng_flags *flags) {
+static void monologue_bundle_accept(struct call_monologue *ml, const sdp_ng_flags *flags) {
 	if (!ML_ISSET(ml, BUNDLE))
 		return;
 
@@ -3765,7 +3883,11 @@ static bool media_open_ports(struct call_media *media) {
 		MEDIA_CLEAR(media, PUBLIC);
 
 		socket_port_q q = IQUEUE_INIT;
-		if (!get_consecutive_ports(&q, em->num_ports, em_il->local_intf, label))
+		if (em->wanted_port) {
+			if (!get_specific_ports(&q, em->num_ports, em->wanted_port, em_il->local_intf, label))
+				return false;
+		}
+		else if (!get_consecutive_ports(&q, em->num_ports, em_il->local_intf, label))
 			return false;
 
 		struct socket_port_link *spl;
@@ -3829,7 +3951,7 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 		ML_SET(sender_ml, NO_RECORDING);
 	}
 
-	dbg_int("this="STR_FORMAT" other="STR_FORMAT, STR_FMT(&receiver_ml->tag), STR_FMT(&sender_ml->tag));
+	dbg_int("this=" STR_FORMAT " other="STR_FORMAT, STR_FMT(&receiver_ml->tag), STR_FMT(&sender_ml->tag));
 
 	if (flags->opmode == OP_OFFER)
 		ML_CLEAR(receiver_ml, FINAL_RESPONSE);
@@ -3860,7 +3982,7 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 			if (sender_media->logical_intf == NULL)
 				goto error_intf;
 
-			ilog(LOG_DEBUG, "Media type '"STR_FORMAT"' is to be removed by SDP manipulations.", STR_FMT(&sp->type));
+			ilog(LOG_DEBUG, "Media type '" STR_FORMAT "' is to be removed by SDP manipulations.", STR_FMT(&sp->type));
 			continue;
 		}
 
@@ -3934,8 +4056,10 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 				flags->opmode == OP_OFFER ? media_extmap_strip_mask : media_extmap_strip, flags);
 
 		if (flags->opmode == OP_OFFER) {
-			ilog(LOG_DEBUG, "Setting media recording slots to %u", flags->media_rec_slot_offer);
-			sender_media->media_rec_slot = receiver_media->media_rec_slot = flags->media_rec_slot_answer;
+			ilog(LOG_DEBUG, "Setting media recording slots to %d/%d",
+					flags->media_rec_slot_offer, flags->media_rec_slot_answer);
+			sender_media->media_rec_slot = flags->media_rec_slot_offer;
+			receiver_media->media_rec_slot = flags->media_rec_slot_answer;
 		}
 
 		codecs_offer_answer(receiver_media, sender_media, sp, flags);
@@ -3994,8 +4118,9 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 		}
 
 		/* ICE stuff - must come after interface and address family selection */
-		__ice_offer(flags, receiver_media, sender_media, ice_is_restart(sender_media->ice_agent, sp));
-
+		ice_accept(flags, sender_media, sp);
+		ice_set_options(flags, receiver_media, MEDIA_ISSET(sender_media, ICE));
+		ice_passthrough(sender_media, receiver_media, flags);
 
 		/* we now know what's being advertised by the other side */
 		MEDIA_SET(sender_media, INITIALIZED);
@@ -4038,17 +4163,17 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 				goto error_ports;
 		}
 
+		__endpoint_map_want_port(sender_media->endpoint_map, flags->from_local_ports, sp->index - 1);
+
 		update_init_subscribers(sender_media, sp, flags, flags->opmode);
 		__update_init_medias(&old_medias, flags->opmode);
-
-		media_update_transcoding_flag(receiver_media);
-		media_update_transcoding_flag(sender_media);
 
 		sdp_sp_move(&sender_media->sp, sp);
 	}
 
 	monologue_bundle_accept(sender_ml, flags);
-	monologue_bundle_offer(receiver_ml, flags);
+	if (flags->opmode == OP_OFFER)
+		monologue_bundle_offer(receiver_ml, flags);
 	monologue_bundle_check_consistency(receiver_ml);
 	monologue_bundle_check_heads(receiver_ml);
 
@@ -4065,9 +4190,7 @@ int monologue_offer_answer(struct call_monologue *monologues[2], sdp_streams_q *
 	monologue_media_start(receiver_ml);
 
 	// set ipv4/ipv6/mixed media stats
-	if (flags->opmode == OP_OFFER || flags->opmode == OP_ANSWER) {
-		statistics_update_ip46_inc_dec(receiver_ml->call, CMC_INCREMENT);
-	}
+	statistics_update_ip46_inc_dec(receiver_ml->call, CMC_INCREMENT);
 
 	return 0;
 
@@ -4080,14 +4203,16 @@ error_intf:
 	return ERROR_NO_FREE_LOGS;
 }
 
+
 void media_subscriptions_clear(subscription_q *q) {
 	i_queue_clear_full(q, media_subscription_free);
 }
 
+
 __attribute__((nonnull(1, 2, 3, 4)))
 static inline void __remove_sub_link_store(struct call_media *which, struct media_subscription *ms,
 		struct call_media *from, struct media_subscription *rev_ms,
-		subscription_store_ht ht)
+		subscription_store_ht ht, const sdp_ng_flags *flags)
 {
 	ilog(LOG_DEBUG, "Unsubscribing media with monologue tag '" STR_FORMAT_M "' (index: %d) "
 			"from media with monologue tag '" STR_FORMAT_M "' (index: %d)",
@@ -4113,19 +4238,21 @@ __attribute__((nonnull(1, 2)))
 static inline void __unsubscribe_media_link_store(struct call_media *which, struct media_subscription *ms,
 		subscription_store_ht ht)
 {
-	__remove_sub_link_store(which, ms, ms->media, ms->reverse, ht);
+	__remove_sub_link_store(which, ms, ms->media, ms->reverse, ht, NULL);
 }
 
 __attribute__((nonnull(1, 2)))
-static inline void __unsubscribe_subscriber_media_link(struct call_media *from, struct media_subscription *rev_ms)
+static inline void __unsubscribe_subscriber_media_link(struct call_media *from, struct media_subscription *rev_ms,
+		const sdp_ng_flags *flags)
 {
-	__remove_sub_link_store(rev_ms->media, rev_ms->reverse, from, rev_ms, subscription_store_ht_null());
+	__remove_sub_link_store(rev_ms->media, rev_ms->reverse, from, rev_ms, subscription_store_ht_null(), flags);
 }
 
 __attribute__((nonnull(1, 2)))
-static void __unsubscribe_media_link(struct call_media *which, struct media_subscription *ms)
+static void __unsubscribe_media_link(struct call_media *which, struct media_subscription *ms,
+		const sdp_ng_flags *flags)
 {
-	__unsubscribe_media_link_store(which, ms, subscription_store_ht_null());
+	__remove_sub_link_store(which, ms, ms->media, ms->reverse, subscription_store_ht_null(), flags);
 }
 
 /**
@@ -4149,7 +4276,7 @@ bool unsubscribe_media(struct call_media *which, struct call_media *from)
 		return false;
 	}
 
-	__unsubscribe_media_link(which, ms);
+	__unsubscribe_media_link(which, ms, NULL);
 	return true;
 }
 /**
@@ -4180,8 +4307,8 @@ INLINE void __unsubscribe_media_from_all(struct call_media *media, subscription_
 __attribute__((nonnull(1)))
 INLINE void __unsubscribe_all_from_media(struct call_media *media)
 {
-	IQUEUE_FOREACH_SAFE(&media->media_subscribers, subscription)
-		__unsubscribe_subscriber_media_link(media, subscription);
+	while (media->media_subscribers.head)
+		__unsubscribe_subscriber_media_link(media, media->media_subscribers.head, NULL);
 }
 
 __attribute__((nonnull(1)))
@@ -4229,6 +4356,60 @@ void unsubscribe_monologue_from_all(struct call_monologue *ml) {
 void unsubscribe_all_from_monologue(struct call_monologue *ml) {
 	__unsubscribe_all_from_monologue(ml);
 }
+
+
+// XXX consolidate with __unsubscribe_all_offer_answer_medias etc
+__attribute__((nonnull(1, 2, 5)))
+static bool __media_do_unsubscribe(struct call_media *media,
+		subscription_q *subs,
+		enum ng_opmode opmode, const char *reason,
+		void (*unsub_fn)(struct call_media *, struct media_subscription *, const sdp_ng_flags *),
+		bool (*check)(struct media_subscription *, struct call_monologue *),
+		struct call_monologue *check_arg)
+{
+	bool ret = false;
+
+	IQUEUE_FOREACH_SAFE(subs, ms) {
+		if (check && !check(ms, check_arg))
+			continue;
+
+		__auto_type other = ms->media;
+
+		__media_unconfirm(media, reason);
+		unsub_fn(media, ms, NULL);
+		update_init_subscribers(other, NULL, NULL, opmode);
+
+		codec_update_media_source_handlers(other, .reset_transcoding = true);
+		codec_update_media_handlers(other);
+
+		ret = true;
+	}
+
+	return ret;
+}
+
+
+__attribute__((nonnull(1, 4)))
+static bool media_do_unsubscribe_subscriptions(struct call_media *media,
+		enum ng_opmode opmode, const char *reason,
+		bool (*check)(struct media_subscription *, struct call_monologue *),
+		struct call_monologue *check_arg)
+{
+	return __media_do_unsubscribe(media, &media->media_subscriptions,
+			opmode, reason, __unsubscribe_media_link, check, check_arg);
+}
+
+
+__attribute__((nonnull(1, 4)))
+static bool media_do_unsubscribe_subscribers(struct call_media *media,
+		enum ng_opmode opmode, const char *reason,
+		bool (*check)(struct media_subscription *, struct call_monologue *),
+		struct call_monologue *check_arg)
+{
+	return __media_do_unsubscribe(media, &media->media_subscribers,
+			opmode, reason, __unsubscribe_subscriber_media_link, check, check_arg);
+}
+
 
 
 /**
@@ -4400,7 +4581,7 @@ bool call_ml_sendonly_inactive(struct call_monologue *ml) {
 
 /* called with call->master_lock held in W */
 __attribute__((nonnull(1, 2, 3)))
-int monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_flags *flags) {
+bool monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_flags *flags) {
 	__call_monologue_init_from_flags(ml, NULL, flags);
 
 	if (flags->exclude_recording)
@@ -4417,18 +4598,19 @@ int monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_
 		media_update_type(media, sp);
 		media_update_protocol(media, sp);
 		media_update_media_id(media, sp);
+		media_update_label(media, flags, &sp->label);
 		media_loop_protect(sp, media);
 		media_update_flags(media, sp);
 		media_update_crypto(media, sp, flags);
 		media_update_attrs(media, sp);
 		media_update_format(media, sp);
 		media_set_ptime(media, sp, flags->ptime, 0);
-		media_update_extmap(media, sp, NULL, flags);
+		media_update_extmap(media, sp, media_extmap_accept, flags);
 
 		codec_store_populate(&media->codecs, &sp->codecs,
 				.allow_asymmetric = !!flags->allow_asymmetric_codecs);
 		if (codec_store_accept_one(&media->codecs, &flags->codec_accept, !!flags->accept_any))
-			return -1;
+			return false;
 
 		// we can definitely receive if needed
 		bf_copy(&media->media_flags, MEDIA_FLAG_RECV, &sp->sp_flags, SP_FLAG_SEND);
@@ -4447,10 +4629,9 @@ int monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_
 		__init_interface(media, &flags->interface, num_ports);
 
 		if (media->logical_intf == NULL)
-			return -1; // XXX return error code
+			return false;
 
-		/* ICE stuff - must come after interface and address family selection */
-		__ice_offer(flags, media, media, ice_is_restart(media->ice_agent, sp));
+		ice_accept(flags, media, sp);
 
 		MEDIA_SET(media, INITIALIZED);
 
@@ -4488,18 +4669,22 @@ int monologue_publish(struct call_monologue *ml, sdp_streams_q *streams, sdp_ng_
 	if (!monologue_open_ports(ml))
 		goto error_ports;
 
+	monologue_bundle_accept(ml, flags);
+
+	monologue_bundle_set_sinks(ml);
+
 	monologue_media_start(ml);
 
-	return 0;
+	return true;
 
 error_ports:
 	ilog(LOG_ERR, "Error allocating media ports");
-	return -1;
+	return false;
 }
 
 /* called with call->master_lock held in W */
 __attribute__((nonnull(1, 2, 3)))
-static int monologue_subscribe_request1(struct call_media *src_media, struct call_monologue *dst_ml,
+static bool monologue_subscribe_request1(struct call_media *src_media, struct call_monologue *dst_ml,
 		sdp_ng_flags *flags, subscription_store_ht ht)
 {
 	unsigned int idx_diff = 0, rev_idx_diff = 0;
@@ -4596,32 +4781,27 @@ static int monologue_subscribe_request1(struct call_media *src_media, struct cal
 	// interface selection
 	__init_interface(dst_media, &flags->interface, num_ports);
 	if (dst_media->logical_intf == NULL)
-		return -1; // XXX return error code
+		return false;
 
-	__ice_offer(flags, dst_media, src_media, ice_is_restart(src_media->ice_agent, sp));
+	ice_set_options(flags, dst_media, MEDIA_ISSET(src_media, ICE));
 
 	struct endpoint_map *em = __get_endpoint_map(dst_media, num_ports, NULL, flags, true);
 	if (!em)
-		return -1; // XXX error - no ports
+		return false;
 
 	__num_media_streams(dst_media, num_ports);
 
 	if (!__init_streams(dst_media, NULL, flags))
-		return -1;
+		return false;
 
 	update_init_subscribers(src_media, NULL, NULL, flags->opmode);
 
-	if (!monologue_open_ports(dst_ml)) {
-		ilog(LOG_ERR, "Error allocating media ports");
-		return -1;
-	}
-
-	return 0;
+	return true;
 }
 
 /* called with call->master_lock held in W */
 __attribute__((nonnull(1, 2, 3)))
-int monologue_subscribe_request(const medias_q *medias, struct call_monologue *dst_ml, sdp_ng_flags *flags) {
+bool monologue_subscribe_request(const medias_q *medias, struct call_monologue *dst_ml, sdp_ng_flags *flags) {
 	g_auto(subscription_store_ht) ht = subscription_store_ht_new();
 
 	__unsubscribe_monologue_from_all(dst_ml, ht);
@@ -4632,19 +4812,31 @@ int monologue_subscribe_request(const medias_q *medias, struct call_monologue *d
 		if (!src_media)
 			continue;
 
-		int ret = monologue_subscribe_request1(src_media, dst_ml, flags, ht);
-		if (ret)
-			return -1;
+		bool ret = monologue_subscribe_request1(src_media, dst_ml, flags, ht);
+		if (!ret)
+			return false;
 	}
+
+	monologue_bundle_offer(dst_ml, flags);
+	monologue_bundle_check_consistency(dst_ml);
+	monologue_bundle_check_heads(dst_ml);
+
+	if (!monologue_open_ports(dst_ml)) {
+		ilog(LOG_ERR, "Error allocating media ports");
+		return false;
+	}
+
+	monologue_bundle_set_fds(dst_ml);
+	monologue_bundle_set_sinks(dst_ml);
 
 	monologue_media_start(dst_ml);
 
-	return 0;
+	return true;
 }
 
 /* called with call->master_lock held in W */
 __attribute__((nonnull(1, 2, 3)))
-int monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flags, sdp_streams_q *streams) {
+bool monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flags, sdp_streams_q *streams) {
 	struct media_subscription *rev_ms = NULL;
 	g_auto(str_ht) mid_tracker = str_ht_new();
 
@@ -4691,7 +4883,7 @@ int monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flag
 					.answer_cs = &src_media->codecs,
 					.allow_asymmetric = !!flags->allow_asymmetric_codecs);
 			if (!codec_store_is_full_answer(&src_media->codecs, &dst_media->codecs))
-				return -1;
+				return false;
 		}
 
 		codec_handlers_update(src_media, dst_media, .flags = flags,
@@ -4706,7 +4898,7 @@ int monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flag
 		__dtls_logic(flags, dst_media, sp);
 
 		if (!__init_streams(dst_media, sp, flags))
-			return -1;
+			return false;
 
 		MEDIA_CLEAR(dst_media, RECV);
 		bf_copy(&dst_media->media_flags, MEDIA_FLAG_SEND, &sp->sp_flags, SP_FLAG_RECV);
@@ -4722,9 +4914,6 @@ int monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flag
 
 		sdp_sp_move(&dst_media->sp, sp);
 
-		media_update_transcoding_flag(dst_media);
-		media_update_transcoding_flag(src_media);
-
 		codec_update_media_source_handlers(dst_media, .flags = flags);
 		codec_update_media_source_handlers(src_media);
 		codec_update_media_handlers(src_media);
@@ -4733,11 +4922,20 @@ int monologue_subscribe_answer(struct call_monologue *dst_ml, sdp_ng_flags *flag
 
 	monologue_media_start(dst_ml);
 
-	return 0;
+	return true;
 }
 
+
+__attribute__((nonnull(1)))
+static bool do_unsub_ml_only(struct media_subscription *ms, struct call_monologue *ml) {
+	return !ml || ms->monologue == ml;
+}
+
+
 /* called with call->master_lock held in W */
-int monologue_unsubscribe(struct call_monologue *dst_ml, struct call_monologue *src_ml, sdp_ng_flags *flags) {
+bool monologue_unsubscribe(struct call_monologue *dst_ml, struct call_monologue *src_ml, sdp_ng_flags *flags) {
+	bool ok = false;
+
 	for (unsigned int i = 0; i < dst_ml->medias->len; i++)
 	{
 		struct call_media *media = dst_ml->medias->pdata[i];
@@ -4746,76 +4944,26 @@ int monologue_unsubscribe(struct call_monologue *dst_ml, struct call_monologue *
 
 		__media_unconfirm(media, "media unsubscribe");
 
-		IQUEUE_FOREACH_SAFE(&media->media_subscriptions, ms) {
-			if (src_ml && ms->monologue != src_ml)
-				continue;
+		ok |= media_do_unsubscribe_subscriptions(media, flags->opmode, "media unsubscribe",
+				do_unsub_ml_only, src_ml);
 
-			struct call_media *src_media = ms->media;
+		if (flags->bidirectional)
+			ok |= media_do_unsubscribe_subscribers(media, flags->opmode, "media unsubscribe",
+					do_unsub_ml_only, src_ml);
 
-			__media_unconfirm(src_media, "media unsubscribe");
-			__unsubscribe_media_link(media, ms);
-			update_init_subscribers(src_media, NULL, NULL, flags->opmode);
-		}
-
-		if (flags->bidirectional) {
-			IQUEUE_FOREACH_SAFE(&media->media_subscribers, ms) {
-				if (src_ml && ms->monologue != src_ml)
-					continue;
-
-				struct call_media *src_media = ms->media;
-
-				__media_unconfirm(src_media, "media unsubscribe");
-				__unsubscribe_media_link(src_media, ms->reverse);
-				update_init_subscribers(src_media, NULL, NULL, flags->opmode);
-			}
-		}
-
+		codec_update_media_source_handlers(media, .flags = flags, .reset_transcoding = true);
 		update_init_subscribers(media, NULL, NULL, flags->opmode);
+		codec_update_media_handlers(media);
 	}
 
 	if (!src_ml)
 		monologue_destroy(dst_ml);
 
-	return 0;
+	return ok;
 }
 
-static bool inject_media_types_match(const struct call_media *src_media, const struct call_media *dst_media) {
-	if (!src_media || !dst_media)
-		return false;
-	if (src_media->type_id != MT_AUDIO || dst_media->type_id != MT_AUDIO)
-		return false;
-	return !str_cmp_str(&src_media->type, &dst_media->type);
-}
 
-static struct call_media *inject_find_destination_media(struct call_media *src_media,
-		struct call_monologue *dst_ml)
-{
-	struct call_media *dst_media = NULL;
-
-	if (src_media->media_id.len) {
-		dst_media = t_hash_table_lookup(dst_ml->media_ids, &src_media->media_id);
-		if (inject_media_types_match(src_media, dst_media))
-			return dst_media;
-	}
-
-	// best-effort match by index
-	if (src_media->index > 0 && src_media->index <= dst_ml->medias->len) {
-		dst_media = dst_ml->medias->pdata[src_media->index - 1];
-		if (inject_media_types_match(src_media, dst_media))
-			return dst_media;
-	}
-
-	// fallback to first same media type
-	for (unsigned int i = 0; i < dst_ml->medias->len; i++) {
-		dst_media = dst_ml->medias->pdata[i];
-		if (inject_media_types_match(src_media, dst_media))
-			return dst_media;
-	}
-
-	return NULL;
-}
-
-static bool media_has_inject_subscriptions(const struct call_media *media) {
+bool media_has_inject_subscriptions(const struct call_media *media) {
 	IQUEUE_FOREACH(&media->media_subscriptions, ms) {
 		if (ms->attrs.inject)
 			return true;
@@ -4823,219 +4971,124 @@ static bool media_has_inject_subscriptions(const struct call_media *media) {
 	return false;
 }
 
-static void inject_set_subscription_attrs(struct media_subscription *ms) {
-	if (!ms)
-		return;
-	ms->attrs.inject = true;
-	ms->attrs.offer_answer = false;
-	ms->attrs.egress = false;
-	ms->attrs.rtcp_only = false;
-}
-
-static void inject_reconfigure_destination_media(struct call_media *dst_media,
-		bool force_audio_player, const sdp_ng_flags *flags)
+//
+// XXX could use a callback function instead of bools/attrs
+__attribute__((nonnull(1, 2, 5, 6, 7, 8)))
+static bool subscriber_connect1(struct call_media *src_media, struct call_monologue *dst_ml,
+		bool directional, bool bidirectional,
+		medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias,
+		const struct sink_attrs *attrs)
 {
-	g_auto(sdp_ng_flags) local_flags;
-	bool reconfigured = false;
-	call_ng_flags_init(&local_flags, flags ? flags->opmode : OP_OTHER);
-	local_flags.audio_player = force_audio_player ? AP_FORCE : AP_OFF;
-	if (flags)
-		local_flags.allow_asymmetric_codecs = flags->allow_asymmetric_codecs;
+	// avoid connect to self XXX allow in some cases?
+	if (src_media->monologue == dst_ml)
+		return false;
 
-	IQUEUE_FOREACH(&dst_media->media_subscriptions, ms) {
-		struct call_media *src_media = ms->media;
-		if (!inject_media_types_match(src_media, dst_media))
-			continue;
+	struct call_media *dst_media = NULL;
 
-		codec_handlers_update(src_media, dst_media,
-				.flags = &local_flags,
-				.allow_asymmetric = !!local_flags.allow_asymmetric_codecs,
-				.reset_transcoding = true);
-		reconfigured = true;
+	// try a=mid first if there is one
+	if (src_media->media_id.len) {
+		dst_media = t_hash_table_lookup(dst_ml->media_ids, &src_media->media_id);
+		// type must still match
+		if (dst_media && str_cmp_str(&dst_media->type, &src_media->type))
+			dst_media = NULL;
 	}
 
-	if (force_audio_player)
-		audio_player_activate(dst_media);
-	else if (!reconfigured) {
-		MEDIA_CLEAR(dst_media, AUDIO_PLAYER);
-		audio_player_stop(dst_media);
+	// otherwise try by index
+	if (!dst_media) {
+		for (unsigned int j = 0; j < dst_ml->medias->len; j++) {
+			unsigned int dx = (j + src_media->index - 1) % dst_ml->medias->len;
+			dst_media = dst_ml->medias->pdata[dx];
+			if (!dst_media)
+				continue;
+			// XXX avoid duplicate dst_media from same src_ml?
+			// if type matches, we can connect
+			if (!str_cmp_str(&dst_media->type, &src_media->type))
+				break;
+			dst_media = NULL;
+		}
 	}
-}
 
-/* called with call->master_lock held in W */
-int monologue_inject_start(struct call_monologue *src_ml, struct call_monologue *dst_ml, sdp_ng_flags *flags) {
-	bool has_candidates = false;
-	bool linked = false;
+	// anything found?
+	if (!dst_media) {
+		ilog(LOG_WARN, "Unable to find usable media (type '" STR_FORMAT "') to connect call",
+				STR_FMT(&src_media->type));
+		return false;
+	}
 
-	for (unsigned int i = 0; i < src_ml->medias->len; i++) {
-		struct call_media *src_media = src_ml->medias->pdata[i];
-		if (!src_media || src_media->type_id != MT_AUDIO)
-			continue;
+	__media_unconfirm(src_media, "connect");
+	__media_unconfirm(dst_media, "connect");
 
-		struct call_media *dst_media = inject_find_destination_media(src_media, dst_ml);
-		if (!dst_media)
-			continue;
-
-		has_candidates = true;
-
-		struct media_subscription *existing_ms =
-			call_get_media_subscription(dst_media->media_subscriptions_ht, src_media);
-		if (existing_ms && !existing_ms->attrs.inject) {
-			ilog(LOG_WARN, "Inject failed for destination tag '" STR_FORMAT_M "': "
-					"media pair %d <- %d already has non-inject subscription",
+	if (!directional)
+		__subscribe_medias_both_ways(src_media, dst_media, false, unconf_medias);
+	else {
+		__auto_type ms = call_get_media_subscription(dst_media->media_subscriptions_ht,
+				src_media);
+		if (!ms)
+			add_media_subscription(dst_media, src_media, attrs);
+		else if (!attrs->offer_answer && ms->attrs.offer_answer) {
+			ilog(LOG_WARN, "Connect failed for destination tag '" STR_FORMAT_M "': "
+					"media pair %d <- %d already has offer/answer subscription",
 					STR_FMT_M(&dst_ml->tag), dst_media->index, src_media->index);
-			return -1;
+			return false;
+		}
+
+		if (bidirectional) {
+			ms = call_get_media_subscription(src_media->media_subscriptions_ht,
+					dst_media);
+			if (!ms)
+				add_media_subscription(src_media, dst_media, attrs);
 		}
 	}
 
-	if (!has_candidates)
-		return -1;
+	t_queue_push_tail(upd_src_medias, src_media);
+	t_queue_push_tail(upd_dst_medias, dst_media);
+
+	return true;
+}
+
+
+bool monologue_connect(struct call_monologue *src_ml, struct call_monologue *dst_ml,
+		sdp_ng_flags *flags,
+		const struct sink_attrs *attrs)
+{
+	bool ok = false;
+	g_auto(medias_q) upd_src_medias = TYPED_GQUEUE_INIT;
+	g_auto(medias_q) upd_dst_medias = TYPED_GQUEUE_INIT;
+	g_auto(medias_q) unconf_medias = TYPED_GQUEUE_INIT;
 
 	for (unsigned int i = 0; i < src_ml->medias->len; i++) {
-		struct call_media *src_media = src_ml->medias->pdata[i];
-		if (!src_media || src_media->type_id != MT_AUDIO)
+		__auto_type src_media = src_ml->medias->pdata[i];
+		if (!src_media)
 			continue;
 
-		struct call_media *dst_media = inject_find_destination_media(src_media, dst_ml);
-		if (!dst_media)
-			continue;
-
-		struct media_subscription *dst_to_src_ms =
-			call_get_media_subscription(dst_media->media_subscriptions_ht, src_media);
-		if (!dst_to_src_ms) {
-			add_media_subscription(dst_media, src_media, &(struct sink_attrs) { .inject = true });
-			dst_to_src_ms = call_get_media_subscription(dst_media->media_subscriptions_ht, src_media);
-		}
-		if (!dst_to_src_ms)
-			continue;
-
-		inject_set_subscription_attrs(dst_to_src_ms);
-
-		linked = true;
+		bool y = subscriber_connect1(src_media, dst_ml,
+				flags->directional, flags->bidirectional,
+				&upd_src_medias, &upd_dst_medias, &unconf_medias,
+				attrs);
+		if (y)
+			ok = true;
 	}
 
-	if (!linked)
-		return -1;
+	subscriber_connect_finish(&upd_src_medias, &upd_dst_medias, &unconf_medias, flags);
 
-	for (unsigned int i = 0; i < dst_ml->medias->len; i++) {
-		struct call_media *dst_media = dst_ml->medias->pdata[i];
-		if (!dst_media || dst_media->type_id != MT_AUDIO)
-			continue;
-		if (!media_has_inject_subscriptions(dst_media))
-			continue;
-		inject_reconfigure_destination_media(dst_media, true, flags);
-	}
-
-	update_init_monologue_subscribers(dst_ml, flags->opmode);
-	return 0;
-}
-
-/* called with call->master_lock held in W */
-int monologue_inject_stop(struct call_monologue *src_ml, struct call_monologue *dst_ml, sdp_ng_flags *flags) {
-	bool removed_any = false;
-
-	for (unsigned int i = 0; i < dst_ml->medias->len; i++) {
-		struct call_media *dst_media = dst_ml->medias->pdata[i];
-		bool removed_from_media = false;
-
-		if (!dst_media || dst_media->type_id != MT_AUDIO)
-			continue;
-
-		IQUEUE_FOREACH_SAFE(&dst_media->media_subscriptions, ms) {
-			struct call_media *src_media = ms->media;
-			if (!src_media)
-				continue;
-			if (!ms->attrs.inject)
-				continue;
-			if (ms->monologue != src_ml)
-				continue;
-
-			if (!unsubscribe_media(dst_media, src_media))
-				continue;
-
-			removed_any = true;
-			removed_from_media = true;
-		}
-
-		if (removed_from_media) {
-			bool still_injected = media_has_inject_subscriptions(dst_media);
-			inject_reconfigure_destination_media(dst_media, still_injected, flags);
-		}
-	}
-
-	if (!removed_any)
-		return -1;
-
-	update_init_monologue_subscribers(dst_ml, flags->opmode);
-	return 0;
+	return ok;
 }
 
 
-void subscriber_connect(const medias_q *src_medias, struct call_monologue *dst_ml, sdp_ng_flags *flags,
-		bool directional, medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias)
+bool subscriber_connect(const medias_q *src_medias, struct call_monologue *dst_ml,
+		bool directional, bool bidirectional, medias_q *upd_src_medias, medias_q *upd_dst_medias, medias_q *unconf_medias,
+		const struct sink_attrs *attrs)
 {
+	bool ok = false;
+
 	// for each source media, find a usable destination media
 	for (auto_iter(l, src_medias->head); l; l = l->next) {
-		__auto_type src_media = l->data;
-
-		// avoid connect to self XXX allow in some cases?
-		if (src_media->monologue == dst_ml)
-			continue;
-
-		struct call_media *dst_media = NULL;
-
-		// try a=mid first if there is one
-		if (src_media->media_id.len) {
-			dst_media = t_hash_table_lookup(dst_ml->media_ids, &src_media->media_id);
-			// type must still match
-			if (dst_media && str_cmp_str(&dst_media->type, &src_media->type))
-				dst_media = NULL;
-		}
-
-		// otherwise try by index
-		if (!dst_media) {
-			for (unsigned int j = 0; j < dst_ml->medias->len; j++) {
-				unsigned int dx = (j + src_media->index - 1) % dst_ml->medias->len;
-				dst_media = dst_ml->medias->pdata[dx];
-				if (!dst_media)
-					continue;
-				// XXX avoid duplicate dst_media from same src_ml?
-				// if type matches, we can connect
-				if (!str_cmp_str(&dst_media->type, &src_media->type))
-					break;
-				dst_media = NULL;
-			}
-		}
-
-		// anything found?
-		if (!dst_media) {
-			ilog(LOG_WARN, "Unable to find usable media (type '" STR_FORMAT "') to connect call",
-					STR_FMT(&src_media->type));
-			continue;
-		}
-
-		__media_unconfirm(src_media, "connect");
-		__media_unconfirm(dst_media, "connect");
-
-		if (!directional)
-			__subscribe_medias_both_ways(src_media, dst_media, false, unconf_medias);
-		else {
-			__auto_type ms = call_get_media_subscription(dst_media->media_subscriptions_ht,
-					src_media);
-			if (!ms)
-				add_media_subscription(dst_media, src_media, &(struct sink_attrs) { });
-
-			if (flags->bidirectional) {
-				ms = call_get_media_subscription(src_media->media_subscriptions_ht,
-						dst_media);
-				if (!ms)
-					add_media_subscription(src_media, dst_media, &(struct sink_attrs) { });
-			}
-		}
-
-		t_queue_push_tail(upd_src_medias, src_media);
-		t_queue_push_tail(upd_dst_medias, dst_media);
+		if (subscriber_connect1(l->data, dst_ml, directional, bidirectional, upd_src_medias, upd_dst_medias, unconf_medias,
+					attrs))
+			ok = true;
 	}
+
+	return ok;
 }
 
 
@@ -5055,24 +5108,26 @@ void subscriber_connect_finish(medias_q *upd_src_medias, medias_q *upd_dst_media
 	for (auto_iter(l, upd_dst_medias->head); l; l = l->next) {
 		__auto_type dst_media = l->data;
 		media_set_audio_player(dst_media, flags);
-		codec_update_media_source_handlers(dst_media, .flags = flags);
+		codec_update_media_source_handlers(dst_media, .flags = flags, .reset_transcoding = true);
 		codec_update_media_handlers(dst_media);
-		update_init_subscribers(dst_media, NULL, NULL, flags->opmode);
+		audio_player_activate(dst_media);
 	}
 
 	__update_init_medias(unconf_medias, flags->opmode);
 }
 
 
-void dialogue_connect(const medias_q *src_medias, struct call_monologue *dst_ml, sdp_ng_flags *flags) {
+bool dialogue_connect(const medias_q *src_medias, struct call_monologue *dst_ml, sdp_ng_flags *flags, const struct sink_attrs *attrs) {
 	g_auto(medias_q) upd_src_medias = TYPED_GQUEUE_INIT;
 	g_auto(medias_q) upd_dst_medias = TYPED_GQUEUE_INIT;
 	g_auto(medias_q) unconf_medias = TYPED_GQUEUE_INIT;
 
-	subscriber_connect(src_medias, dst_ml, flags, flags->directional, &upd_src_medias,
-			&upd_dst_medias, &unconf_medias);
+	bool ok = subscriber_connect(src_medias, dst_ml, flags->directional, flags->bidirectional, &upd_src_medias,
+			&upd_dst_medias, &unconf_medias, attrs);
 
 	subscriber_connect_finish(&upd_src_medias, &upd_dst_medias, &unconf_medias, flags);
+
+	return ok;
 }
 
 
@@ -5093,7 +5148,7 @@ const rtp_payload_type *__rtp_stats_codec(struct call_media *m) {
 	if (!m->streams.head)
 		return NULL;
 
-	ps = m->streams.head->data;
+	ps = m->streams.head;
 
 	__auto_type iter = t_hash_table_iter(ps->rtp_stats);
 	struct rtp_stats *rs, *top = NULL;
@@ -5130,7 +5185,7 @@ static int64_t add_ongoing_calls_dur_in_interval(int64_t interval_start,
 
 		if (!call->monologues.head || IS_FOREIGN_CALL(call))
 			goto next;
-		ml = call->monologues.head->data;
+		ml = call->monologues.head;
 		if (interval_start > ml->started) {
 			res += interval_duration;
 		} else {
@@ -5145,9 +5200,7 @@ next:
 }
 
 static void __call_cleanup(call_t *c) {
-	for (__auto_type l = c->streams.head; l; l = l->next) {
-		struct packet_stream *ps = l->data;
-
+	IQUEUE_FOREACH(&c->streams, ps) {
 		send_timer_put(&ps->send_timer);
 		jb_put(&ps->jb);
 		__unkernelize(ps, "final call cleanup");
@@ -5162,21 +5215,20 @@ static void __call_cleanup(call_t *c) {
 		t_queue_clear_full(&ps->rtp_mirrors, free_sink_handler);
 	}
 
-	for (__auto_type l = c->medias.head; l; l = l->next) {
-		struct call_media *md = l->data;
+	IQUEUE_FOREACH(&c->medias, md) {
 		ice_shutdown(&md->ice_agent);
-		media_stop(md);
+		call_media_stop(md);
 		t38_gateway_put(&md->t38_gateway);
+#ifdef WITH_TRANSCODING
+		media_player_put(&md->players[MP_DEFAULT]);
+		media_player_put(&md->players[MP_REC]);
+#endif
 		audio_player_free(md);
 		mutex_destroy(&md->dtmf_lock);
 		sdp_sp_clear(&md->sp);
 	}
 
-	for (__auto_type l = c->monologues.head; l; l = l->next) {
-		struct call_monologue *ml = l->data;
-		__monologue_stop(ml);
-		media_player_put(&ml->player);
-		media_player_put(&ml->rec_player);
+	IQUEUE_FOREACH(&c->monologues, ml) {
 		if (ml->tone_freqs)
 			g_array_free(ml->tone_freqs, true);
 		obj_release(ml->janus_session);
@@ -5207,8 +5259,6 @@ static bool __remove_call_id_from_hash(str *callid, call_t *c) {
 
 /* called lock-free, but must hold a reference to the call */
 void call_destroy(call_t *c) {
-	struct packet_stream *ps=0;
-	struct call_monologue *ml;
 	struct call_media *md;
 	GList *k;
 	const rtp_payload_type *rtp_pt;
@@ -5253,9 +5303,7 @@ void call_destroy(call_t *c) {
 
 	ilog(LOG_INFO, "Final packet stats:");
 
-	for (__auto_type l = c->monologues.head; l; l = l->next) {
-		ml = l->data;
-
+	IQUEUE_FOREACH(&c->monologues, ml) {
 		// stats output only - no cleanups
 
 		ilog(LOG_INFO, "--- Tag '" STR_FORMAT_M "'%s" STR_FORMAT "%s, created "
@@ -5307,9 +5355,7 @@ void call_destroy(call_t *c) {
 						STR_FMT(&md->format_str));
 			}
 
-			for (__auto_type o = md->streams.head; o; o = o->next) {
-				ps = o->data;
-
+			IQUEUE_FOREACH(&md->streams, ps) {
 				// stats output only - no cleanups
 
 				if (PS_ISSET(ps, FALLBACK_RTCP))
@@ -5344,7 +5390,7 @@ void call_destroy(call_t *c) {
 
 				if (!se->stats_blocks.length || !se->lowest_mos || !se->highest_mos)
 					continue;
-				int mos_samples = (se->stats_blocks.length - se->no_mos_count);
+				int mos_samples = se->mos_samples;
 				if (mos_samples < 1) mos_samples = 1;
 
 				ilog(LOG_INFO, "--- SSRC %s%" PRIx32 "%s", FMT_M(se->h.ssrc));
@@ -5361,7 +5407,7 @@ void call_destroy(call_t *c) {
 					se->highest_mos->mos % 10,
 					((se->highest_mos->reported - c->created) / 1000000L) / 60,
 					((se->highest_mos->reported - c->created) / 1000000L) % 60,
-					(unsigned int) se->packets_lost);
+					ssrc_packets_lost(se));
 				ilog(LOG_INFO, "------ respective (avg/min/max) jitter %" PRIu64 "/%" PRIu64 "/%" PRIu64 " ms, "
 						"RTT-e2e %" PRIu64 ".%" PRIu64 "/%" PRIu64 ".%" PRIu64
 						"/%" PRIu64 ".%" PRIu64 " ms, "
@@ -5434,12 +5480,9 @@ void media_subscription_free(struct media_subscription *p) {
 	g_free(p);
 }
 
-void call_media_free(struct call_media **mdp) {
-	struct call_media *md = *mdp;
+void call_media_free(struct call_media *md) {
 	crypto_params_sdes_queue_clear(&md->sdes_in);
 	crypto_params_sdes_queue_clear(&md->sdes_out);
-	t_queue_clear(&md->streams);
-	t_queue_clear(&md->endpoint_maps);
 	codec_store_cleanup(&md->codecs);
 	codec_store_cleanup(&md->offered_codecs);
 	t_queue_clear_full(&md->generic_attributes, sdp_attr_free);
@@ -5460,6 +5503,16 @@ void call_media_free(struct call_media **mdp) {
 	t_hash_table_destroy(md->extmap_ht);
 	t_queue_clear_full(&md->extmap, rtp_extension_free);
 	t_hash_table_destroy_ptr(&md->pt_media);
+
+	memory_arena_free_lw(md->type.s);
+	memory_arena_free_lw(md->protocol_str.s);
+	memory_arena_free_lw(md->format_str.s);
+	memory_arena_free_lw(md->media_id.s);
+	memory_arena_free_lw(md->label.s);
+	memory_arena_free_lw(md->tls_id.s);
+	memory_arena_free_lw(md->sdp_information.s);
+
+	memory_arena_free_lw(md);
 }
 
 void __monologue_free(struct call_monologue *m) {
@@ -5470,8 +5523,25 @@ void __monologue_free(struct call_monologue *m) {
 		g_string_free(m->last_out_sdp, TRUE);
 	t_queue_clear_full(&m->generic_attributes, sdp_attr_free);
 	t_queue_clear_full(&m->all_attributes, sdp_attr_free);
-	t_queue_clear(&m->tag_aliases);
-	t_queue_clear(&m->groups_other);
+	t_queue_clear_full(&m->tag_aliases, memory_arena_str_dup_free_lw);
+	t_queue_clear_full(&m->groups_other, memory_arena_str_dup_free_lw);
+	sdp_orig_free(&m->sdp_orig_in);
+	sdp_orig_free(&m->sdp_orig_out);
+	memory_arena_free_lw(m->sdp_session_name.s);
+	memory_arena_free_lw(m->sdp_session_timing.s);
+	memory_arena_free_lw(m->sdp_session_uri.s);
+	memory_arena_free_lw(m->sdp_session_email.s);
+	memory_arena_free_lw(m->sdp_session_phone.s);
+	memory_arena_free_lw(m->sdp_session_information.s);
+	memory_arena_free_lw(m->moh_blob.s);
+	memory_arena_free_lw(m->moh_file.s);
+	memory_arena_free_lw(m->label.s);
+	memory_arena_free_lw(m->metadata.s);
+	memory_arena_free_lw(m->tag.s);
+	memory_arena_free_lw(m->call_id.s);
+	memory_arena_free_lw(m->viabranch.s);
+
+	memory_arena_free_lw(m);
 }
 
 static void __call_free(call_t *c) {
@@ -5482,23 +5552,26 @@ static void __call_free(call_t *c) {
 
 	//ilog(LOG_DEBUG, "freeing main call struct");
 
+	memory_arena = &c->buffer;
+
+	call_checkpoint_free_all(c);
 	obj_release(c->dtls_cert);
 	mqtt_timer_stop(&c->mqtt_timer);
 
 	while (c->monologues.head) {
-		m = t_queue_pop_head(&c->monologues);
+		m = i_queue_pop_head(&c->monologues);
 		__monologue_free(m);
 	}
 
 	while (c->medias.head) {
-		md = t_queue_pop_head(&c->medias);
-		call_media_free(&md);
+		md = i_queue_pop_head(&c->medias);
+		call_media_free(md);
 	}
 
 	while (c->endpoint_maps.head) {
-		em = t_queue_pop_head(&c->endpoint_maps);
-
+		em = i_queue_pop_head(&c->endpoint_maps);
 		t_queue_clear_full(&em->intf_sfds, free_sfd_intf_list);
+		memory_arena_free_lw(em);
 	}
 
 	t_hash_table_destroy(c->tags);
@@ -5506,18 +5579,25 @@ static void __call_free(call_t *c) {
 	t_hash_table_destroy(c->labels);
 	t_hash_table_destroy(c->sdps);
 	t_hash_table_destroy(c->endpoints);
-	t_queue_clear(&c->callid_aliases);
+	t_queue_clear_full(&c->callid_aliases, memory_arena_str_dup_free_lw);
 
 	while (c->streams.head) {
-		ps = t_queue_pop_head(&c->streams);
+		ps = i_queue_pop_head(&c->streams);
 		crypto_cleanup(&ps->crypto);
 		t_queue_clear(&ps->sfds);
 		t_hash_table_destroy(ps->rtp_stats);
 		bufferpool_unref(ps->stats_in);
 		bufferpool_unref(ps->stats_out);
+		memory_arena_free_lw(ps);
 	}
 
-	memory_arena_free(&c->buffer);
+	memory_arena_free_lw(c->callid.s);
+	memory_arena_free_lw(c->created_from.s);
+	memory_arena_free_lw(c->xmlrpc_callback.s);
+
+	memory_arena = NULL;
+	arena_free(&c->buffer);
+
 	ice_fragments_cleanup(c->sdp_fragments, true);
 	t_hash_table_destroy(c->sdp_fragments);
 	rwlock_destroy(&c->master_lock);
@@ -5530,15 +5610,16 @@ static call_t *call_create(const str *callid) {
 
 	ilog(LOG_NOTICE, "Creating new call");
 	c = obj_alloc0(call_t, __call_free);
-	memory_arena_init(&c->buffer);
+	arena_init(&c->buffer, memory_arena_malloc, memory_arena_free);
 	rwlock_init(&c->master_lock);
+	mutex_init(&c->kernelize_lock);
 	c->tags = str_ml_ht_new();
 	c->viabranches = str_ml_ht_new();
 	c->labels = str_ml_ht_new();
-	c->sdps = str_ml_ht_new();
+	c->sdps = alloc_str_ml_ht_new();
 	c->endpoints = endpoint_ml_ht_new();
 	call_memory_arena_set(c);
-	c->callid = call_str_cpy(callid);
+	c->callid = memory_arena_str_cpy_lw(callid);
 	c->created = rtpe_now;
 	c->dtls_cert = dtls_cert();
 	c->tos = rtpe_config.default_tos;
@@ -5719,8 +5800,8 @@ static bool call_merge(call_t *call, call_t *call2) {
 	}
 
 	// chcek for tag collisions: duplicate tags are a failure
-	for (auto_iter(l, call2->monologues.head); l; l = l->next) {
-		if (t_hash_table_lookup(call->tags, &l->data->tag))
+	IQUEUE_FOREACH(&call2->monologues, ml) {
+		if (t_hash_table_lookup(call->tags, &ml->tag))
 			return false;
 	}
 
@@ -5730,17 +5811,20 @@ static bool call_merge(call_t *call, call_t *call2) {
 	call_memory_arena_set(call);
 
 	// move buffers
-	bencode_buffer_merge(&call->buffer, &call2->buffer);
+	arena_merge(&call->buffer, &call2->buffer);
+
+	// the ids below are about to be renumbered, and a snapshot is keyed on them
+	call_checkpoint_free_all(call2);
 
 	// move all contained objects: we have to renumber all unique IDs, and redirect any
 	// `call` pointers
 
-	unsigned int last_id = call->monologues.head->data->unique_id;
+	unsigned int last_id = call->monologues.head->unique_id;
 	while (call2->monologues.head) {
-		__auto_type ml = t_queue_pop_head(&call2->monologues);
+		__auto_type ml = i_queue_pop_head(&call2->monologues);
 		ml->unique_id = ++last_id;
 		ml->call = call;
-		t_queue_push_tail(&call->monologues, ml);
+		i_queue_push_tail(&call->monologues, ml);
 		t_hash_table_insert(call->tags, &ml->tag, ml);
 		for (auto_iter(l, ml->tag_aliases.head); l; l = l->next)
 			t_hash_table_insert(call->tags, l->data, ml);
@@ -5750,22 +5834,46 @@ static bool call_merge(call_t *call, call_t *call2) {
 			t_hash_table_insert(call->labels, &ml->label, ml);
 	}
 
-	last_id = call->medias.head->data->unique_id;
+	last_id = call->medias.head->unique_id;
 	while (call2->medias.head) {
-		__auto_type media = t_queue_pop_head(&call2->medias);
+		__auto_type media = i_queue_pop_head(&call2->medias);
 		media->unique_id = ++last_id;
 		media->call = call;
-		t_queue_push_tail(&call->medias, media);
+		i_queue_push_tail(&call->medias, media);
+
+#ifdef WITH_TRANSCODING
+		for (unsigned int i = 0; i < MP_COUNT; i++) {
+			if (media->players[i] && media->players[i]->call) {
+				obj_put(media->players[i]->call);
+				media->players[i]->call = obj_get(call);
+			}
+		}
+#endif
+
+		if (media->ice_agent && media->ice_agent->call) {
+			obj_put(media->ice_agent->call);
+			media->ice_agent->call = obj_get(call);
+		}
 	}
 
 	t_hash_table_foreach_remove(call2->sdp_fragments, fragment_move, call);
 
-	last_id = call->streams.head->data->unique_id;
+	last_id = call->streams.head->unique_id;
 	while (call2->streams.head) {
-		__auto_type stream = t_queue_pop_head(&call2->streams);
+		__auto_type stream = i_queue_pop_head(&call2->streams);
 		stream->unique_id = ++last_id;
 		stream->call = call;
-		t_queue_push_tail(&call->streams, stream);
+		i_queue_push_tail(&call->streams, stream);
+
+		if (stream->send_timer && stream->send_timer->call) {
+			obj_put(stream->send_timer->call);
+			stream->send_timer->call = obj_get(call);
+		}
+
+		if (stream->jb && stream->jb->call) {
+			obj_put(stream->jb->call);
+			stream->jb->call = obj_get(call);
+		}
 	}
 
 	last_id = call->stream_fds.head->data->unique_id;
@@ -5780,16 +5888,16 @@ static bool call_merge(call_t *call, call_t *call2) {
 		t_queue_push_tail(&call->stream_fds, sfd);
 	}
 
-	last_id = call->endpoint_maps.head->data->unique_id;
+	last_id = call->endpoint_maps.head->unique_id;
 	while (call2->endpoint_maps.head) {
-		__auto_type endpoint_map = t_queue_pop_head(&call2->endpoint_maps);
+		__auto_type endpoint_map = i_queue_pop_head(&call2->endpoint_maps);
 		endpoint_map->unique_id = ++last_id;
-		t_queue_push_tail(&call->endpoint_maps, endpoint_map);
+		i_queue_push_tail(&call->endpoint_maps, endpoint_map);
 	}
 
 	// redirect hash table entry for old ID. store old ID in new call
 
-	t_queue_push_tail(&call->callid_aliases, call_str_dup(&call2->callid));
+	t_queue_push_tail(&call->callid_aliases, memory_arena_str_dup_lw(&call2->callid));
 
 	while (call2->callid_aliases.length)
 		t_queue_push_tail(&call->callid_aliases, t_queue_pop_head(&call2->callid_aliases));
@@ -5830,6 +5938,8 @@ static bool call_merge(call_t *call, call_t *call2) {
 
 	rwlock_unlock_w(&call2->master_lock);
 	obj_release(call2);
+
+	call_memory_arena_set(call);
 
 	return true;
 }
@@ -5872,13 +5982,14 @@ call_t *call_get_opmode(const str *callid, enum ng_opmode opmode) {
  *
  * Must be called with call->master_lock held in W.
  */
-struct call_monologue *__monologue_create(call_t *call) {
+struct call_monologue *__monologue_create(call_t *call, const str *callid) {
 	struct call_monologue *ret;
 
 	dbg_int("creating new monologue");
-	ret = uid_alloc(&call->monologues);
+	ret = iuid_alloc(&call->monologues);
 
 	ret->call = call;
+	ret->call_id = memory_arena_str_cpy_lw(callid);
 	ret->created_us = rtpe_now;
 	ret->associated_tags = g_hash_table_new(g_direct_hash, g_direct_equal);
 	ret->medias = medias_arr_new();
@@ -5904,7 +6015,7 @@ void __monologue_tag(struct call_monologue *ml, const str *tag) {
 
 	if (!ml->tag.s) {
 		dbg_int("tagging monologue with '" STR_FORMAT "'", STR_FMT(tag));
-		ml->tag = call_str_cpy(tag);
+		ml->tag = memory_arena_str_cpy_lw(tag);
 		t_hash_table_insert(call->tags, &ml->tag, ml);
 		return;
 	}
@@ -5918,12 +6029,12 @@ void __monologue_tag(struct call_monologue *ml, const str *tag) {
 	// remove old entry first, as `ml->tag` will be changed
 	t_hash_table_remove(call->tags, &ml->tag);
 	// duplicate string and save as alias
-	str *old_tag = call_str_dup(&ml->tag);
+	str *old_tag = memory_arena_str_dup_lw(&ml->tag);
 	t_queue_push_tail(&ml->tag_aliases, old_tag);
 	// add duplicated old tag into hash table
 	t_hash_table_insert(call->tags, old_tag, ml);
 	// update tag to new one
-	ml->tag = call_str_cpy(tag);
+	memory_arena_str_cpy_free(&ml->tag, tag);
 	// and add new one to hash table
 	t_hash_table_insert(call->tags, &ml->tag, ml);
 }
@@ -5934,10 +6045,10 @@ void __monologue_viabranch(struct call_monologue *ml, const str *viabranch) {
 	if (!viabranch || !viabranch->len)
 		return;
 
-	dbg_int("tagging monologue with viabranch '"STR_FORMAT"'", STR_FMT(viabranch));
+	dbg_int("tagging monologue with viabranch '" STR_FORMAT "'", STR_FMT(viabranch));
 	if (ml->viabranch.s)
 		t_hash_table_remove(call->viabranches, &ml->viabranch);
-	ml->viabranch = call_str_cpy(viabranch);
+	memory_arena_str_cpy_free(&ml->viabranch, viabranch);
 	t_hash_table_insert(call->viabranches, &ml->viabranch, ml);
 }
 
@@ -5974,8 +6085,7 @@ void __media_unconfirm(struct call_media *media, const char *reason) {
 	if (!media)
 		return;
 
-	for (__auto_type m = media->streams.head; m; m = m->next) {
-		struct packet_stream *stream = m->data;
+	IQUEUE_FOREACH(&media->streams, stream) {
 		__stream_unconfirm(stream, reason);
 		__unconfirm_sinks(&stream->rtp_sinks, reason);
 		__unconfirm_sinks(&stream->rtcp_sinks, reason);
@@ -5995,8 +6105,7 @@ static void __unkernelize_sinks(sink_handler_q *q, const char *reason) {
 void call_media_unkernelize(struct call_media *media, const char *reason) {
 	if (!media)
 		return;
-	for (__auto_type m = media->streams.head; m; m = m->next) {
-		struct packet_stream *stream = m->data;
+	IQUEUE_FOREACH(&media->streams, stream) {
 		unkernelize(stream, reason);
 		__unkernelize_sinks(&stream->rtp_sinks, reason);
 		__unkernelize_sinks(&stream->rtcp_sinks, reason);
@@ -6034,8 +6143,7 @@ void monologue_destroy(struct call_monologue *monologue) {
 		struct call_media *m = monologue->medias->pdata[i];
 		if (!m)
 			continue;
-		for (__auto_type k = m->streams.head; k; k = k->next) {
-			struct packet_stream *ps = k->data;
+		IQUEUE_FOREACH(&m->streams, ps) {
 			if (ps->selected_sfd && ps->selected_sfd->socket.local.port)
 				ps->last_local_endpoint = ps->selected_sfd->socket.local;
 			ps->selected_sfd = NULL;
@@ -6058,19 +6166,42 @@ static void __tags_unassociate(struct call_monologue *a, struct call_monologue *
 	g_hash_table_remove(b->associated_tags, a);
 }
 
+
+__attribute__((nonnull(1)))
+static bool do_unsub_not_offer_answer(struct media_subscription *ms, struct call_monologue *ml) {
+	return !ms->attrs.offer_answer;
+}
+
 /**
  * Marks the monologue for destruction, or destroys it immediately.
  * It also iterates through the associated monologues and does the same for them.
- *
- * Returns `true`, if we need to update Redis.
  */
-static bool monologue_delete_iter(struct call_monologue *a, int64_t delete_delay_us) {
+static void monologue_delete_iter(struct call_monologue *a, int64_t delete_delay_us) {
 	call_t *call = a->call;
 	if (!call)
-		return 0;
+		return;
+
+	for (unsigned int i = 0; i < a->medias->len; i++) {
+		struct call_media *media = a->medias->pdata[i];
+		if (!media)
+			continue;
+
+		bool ok = false;
+
+		ok |= media_do_unsubscribe_subscriptions(media, OP_DELETE, "delete branch",
+				do_unsub_not_offer_answer, NULL);
+		ok |= media_do_unsubscribe_subscribers(media, OP_DELETE, "delete branch",
+				do_unsub_not_offer_answer, NULL);
+
+		if (ok) {
+			update_init_subscribers(media, NULL, NULL, OP_DELETE);
+
+			codec_update_media_source_handlers(media, .reset_transcoding = true);
+			codec_update_media_handlers(media);
+		}
+	}
 
 	GList *associated = g_hash_table_get_values(a->associated_tags);
-	bool update_redis = false;
 
 	if (delete_delay_us > 0) {
 		ilog(LOG_INFO, "Scheduling deletion of call branch '" STR_FORMAT_M "' "
@@ -6084,7 +6215,6 @@ static bool monologue_delete_iter(struct call_monologue *a, int64_t delete_delay
 		ilog(LOG_INFO, "Deleting call branch '" STR_FORMAT_M "' (via-branch '" STR_FORMAT_M "')",
 				STR_FMT_M(&a->tag), STR_FMT0_M(&a->viabranch));
 		monologue_destroy(a);
-		update_redis = true;
 	}
 
 	/* Look into all associated monologues: cascade deletion to those,
@@ -6098,8 +6228,10 @@ static bool monologue_delete_iter(struct call_monologue *a, int64_t delete_delay
 			monologue_delete_iter(b, delete_delay_us);	/* schedule deletion of B */
 	}
 
+	codec_update_all_source_handlers(a, .reset_transcoding = true);
+	codec_update_all_handlers(a);
+
 	g_list_free(associated);
-	return update_redis;
 }
 
 /**
@@ -6136,10 +6268,10 @@ static struct call_monologue *call_get_monologue_alias(call_t *call, const str *
  *
  * Must be called with call->master_lock held in W.
  */
-struct call_monologue *call_get_or_create_monologue(call_t *call, const str *fromtag) {
+struct call_monologue *call_get_or_create_monologue(call_t *call, const str *callid, const str *fromtag) {
 	struct call_monologue *ret = call_get_monologue(call, fromtag);
 	if (!ret) {
-		ret = __monologue_create(call);
+		ret = __monologue_create(call, callid);
 		__monologue_tag(ret, fromtag);
 	}
 	return ret;
@@ -6164,9 +6296,7 @@ static void __tags_associate(struct call_monologue *a, struct call_monologue *b)
  * Check whether the call object contains some other monologues, which can have own associations.
  */
 static bool call_monologues_associations_left(call_t * c) {
-	for (__auto_type l = c->monologues.head; l; l = l->next)
-	{
-		struct call_monologue * ml = l->data;
+	IQUEUE_FOREACH(&c->monologues, ml) {
 		if (g_hash_table_size(ml->associated_tags) > 0)
 			return true;
 	}
@@ -6187,7 +6317,10 @@ static bool call_monologues_associations_left(call_t * c) {
  *
  * `dialogue` must be initialised to zero.
  */
-static int call_get_monologue_new(struct call_monologue *monologues[2], call_t *call,
+__attribute__((nonnull(1, 2, 3, 4)))
+static int call_get_monologue_new(struct call_monologue *monologues[2],
+		call_t *call,
+		const str *callid,
 		const str *fromtag,
 		const str *totag,
 		const str *viabranch,
@@ -6201,7 +6334,7 @@ static int call_get_monologue_new(struct call_monologue *monologues[2], call_t *
 	ret = call_get_monologue_alias(call, fromtag, flags, &flags->sdp, ep);
 	if (!ret) {
 		/* this is a brand new offer */
-		ret = __monologue_create(call);
+		ret = __monologue_create(call, callid);
 		__monologue_tag(ret, fromtag);
 		goto new_branch;
 	}
@@ -6235,7 +6368,7 @@ static int call_get_monologue_new(struct call_monologue *monologues[2], call_t *
 	 * another monologue without to-tag (to be filled in later) */
 new_branch:
 	dbg_int("create new \"other side\" monologue for viabranch "STR_FORMAT, STR_FMT0(viabranch));
-	os = __monologue_create(call);
+	os = __monologue_create(call, callid);
 	__monologue_viabranch(os, viabranch);
 	goto finish;
 
@@ -6279,7 +6412,10 @@ finish:
  *
  * `dialogue` must be initialised to zero.
  */
-static int call_get_dialogue(struct call_monologue *monologues[2], call_t *call,
+__attribute__((nonnull(1, 2, 3, 4)))
+static int call_get_dialogue(struct call_monologue *monologues[2],
+		call_t *call,
+		const str *callid,
 		const str *fromtag,
 		const str *totag,
 		const str *viabranch,
@@ -6287,7 +6423,7 @@ static int call_get_dialogue(struct call_monologue *monologues[2], call_t *call,
 {
 	struct call_monologue *ft, *tt;
 
-	dbg_int("getting dialogue for tags '"STR_FORMAT"'<>'"STR_FORMAT"' in call '"STR_FORMAT"'",
+	dbg_int("getting dialogue for tags '" STR_FORMAT "'<>'" STR_FORMAT "' in call '" STR_FORMAT "'",
 			STR_FMT(fromtag), STR_FMT(totag), STR_FMT(&call->callid));
 
 	/* ft - is always this side's tag (in offer it's message's from-tag, in answer it's message's to-tag)
@@ -6297,7 +6433,7 @@ static int call_get_dialogue(struct call_monologue *monologues[2], call_t *call,
 	/* we start with the to-tag. if it's not known, we treat it as a branched offer */
 	tt = call_get_monologue(call, totag);
 	if (!tt)
-		return call_get_monologue_new(monologues, call, fromtag, totag, viabranch, flags, ep);
+		return call_get_monologue_new(monologues, call, callid, fromtag, totag, viabranch, flags, ep);
 
 	/* if the from-tag is known already, return that */
 	ft = call_get_monologue_alias(call, fromtag, flags, &flags->sdp, ep);
@@ -6350,14 +6486,14 @@ static int call_get_dialogue(struct call_monologue *monologues[2], call_t *call,
 	 * hence `ft->tag` has to be empty at this stage.
 	 */
 	if (!ft)
-		ft = __monologue_create(call);
+		ft = __monologue_create(call, callid);
 	else if (ft->tag.s) {
 		// Allow an updated/changed to-tag in answers unless the flag to
 		// suppress this feature is set. A changed to-tag will be stored
 		// as a tag alias.
 		if (!flags || flags->opmode != OP_ANSWER || flags->new_branch
 				|| (ML_ISSET(ft, FINAL_RESPONSE) && !flags->provisional))
-			ft = __monologue_create(call);
+			ft = __monologue_create(call, callid);
 	}
 
 tag_setup:
@@ -6385,7 +6521,9 @@ done:
 /* fromtag and totag strictly correspond to the directionality of the message, not to the actual
  * SIP headers. IOW, the fromtag corresponds to the monologue sending this message, even if the
  * tag is actually from the TO header of the SIP message (as it would be in a 200 OK) */
-int call_get_mono_dialogue(struct call_monologue *monologues[2], call_t *call,
+int call_get_mono_dialogue(struct call_monologue *monologues[2],
+		call_t *call,
+		const str *callid,
 		const str *fromtag,
 		const str *totag,
 		const str *viabranch,
@@ -6393,130 +6531,99 @@ int call_get_mono_dialogue(struct call_monologue *monologues[2], call_t *call,
 {
 	/* initial offer */
 	if (!totag || !totag->s)
-		return call_get_monologue_new(monologues, call, fromtag, NULL, viabranch, flags, ep);
+		return call_get_monologue_new(monologues, call, callid, fromtag, NULL, viabranch, flags, ep);
 
-	return call_get_dialogue(monologues, call, fromtag, totag, viabranch, flags, ep);
+	return call_get_dialogue(monologues, call, callid, fromtag, totag, viabranch, flags, ep);
 }
 
-static void media_stop(struct call_media *m) {
+void call_media_stop(struct call_media *m) {
 	if (!m)
 		return;
 	t38_gateway_stop(m->t38_gateway);
+#ifdef WITH_TRANSCODING
+	media_player_stop(m->players[MP_DEFAULT]);
+	media_player_stop(m->players[MP_REC]);
+#endif
 	audio_player_stop(m);
 	codec_handlers_stop(&m->codec_handlers_store, NULL, false);
 	rtcp_timer_stop(&m->rtcp_timer);
 	mqtt_timer_stop(&m->mqtt_timer);
 }
-/**
- * Stops media player of given monologue.
- */
-static void __monologue_stop(struct call_monologue *ml) {
-	media_player_stop(ml->player);
-	media_player_stop(ml->rec_player);
-}
+
+
 /**
  * Stops media player and all medias of given monologue.
- * If asked, stops all media subscribers as well.
  */
-static void monologue_stop(struct call_monologue *ml, bool stop_media_subscribers) {
+static void monologue_stop(struct call_monologue *ml) {
 	/* monologue itself */
-	__monologue_stop(ml);
 	for (unsigned int i = 0; i < ml->medias->len; i++)
 	{
-		media_stop(ml->medias->pdata[i]);
-	}
-	/* monologue's subscribers */
-	if (stop_media_subscribers) {
-		for (unsigned int i = 0; i < ml->medias->len; i++)
-		{
-			struct call_media *media = ml->medias->pdata[i];
-			if (!media)
-				continue;
-			IQUEUE_FOREACH(&media->media_subscribers, ms) {
-				media_stop(ms->media);
-				__monologue_stop(ms->monologue);
-			}
-		}
+		call_media_stop(ml->medias->pdata[i]);
 	}
 }
 
 
-// call must be locked in W.
-// unlocks the call and releases the reference prior to returning, even on error.
-int call_delete_branch(call_t *c, const str *branch,
-	const str *fromtag, const str *totag, ng_command_ctx_t *ctx, int64_t delete_delay)
+__attribute__((nonnull(1)))
+static int call_delete_by_id(call_t *c, const str *callid, ng_command_ctx_t *ctx, int64_t delete_delay,
+		bool stats);
+
+
+// call must be locked in W and will be unlocked upon returning
+__attribute__((nonnull(1)))
+static int call_do_delete_full(call_t *c, int64_t delete_delay) {
+	if (delete_delay > 0) {
+		ilog(LOG_INFO, "Scheduling deletion of entire call in %" PRId64 " seconds", delete_delay / 1000000L);
+		c->deleted_us = rtpe_now + delete_delay;
+		rwlock_unlock_w(&c->master_lock);
+
+		redis_update_onekey(c, rtpe_redis_write);
+	}
+	else {
+		ilog(LOG_INFO, "Deleting entire call");
+		rwlock_unlock_w(&c->master_lock);
+		call_destroy(c);
+	}
+
+	obj_release(c);
+
+	return 0;
+}
+
+// call must be locked in W and will be unlocked upon returning
+__attribute__((nonnull(1)))
+static int call_delete_full(call_t *c, const str *callid, ng_command_ctx_t *ctx, int64_t delete_delay,
+		bool stats)
 {
-	struct call_monologue *ml;
-	int ret;
-	const str *match_tag;
-	bool update = false;
+	if (ctx && stats)
+		ng_call_stats(ctx, c, NULL, NULL, NULL);
 
-	if (delete_delay < 0)
-		delete_delay = rtpe_config.delete_delay_us;
-	else
-		delete_delay *= 1000000L;
-
-	for (__auto_type i = c->monologues.head; i; i = i->next) {
-		ml = i->data;
-		ml->terminated = rtpe_now;
-		ml->term_reason = REGULAR;
-	}
-
-	if (!fromtag || !fromtag->len)
-		goto del_all;
-
-	if ((!totag || !totag->len) && branch && branch->len) {
-		// try a via-branch match
-		ml = t_hash_table_lookup(c->viabranches, branch);
-		if (ml)
-			goto do_delete;
-	}
-
-	match_tag = (totag && totag->len) ? totag : fromtag;
-
-	ml = call_get_monologue(c, match_tag);
-	if (!ml) {
-		if (branch && branch->len) {
-			// also try a via-branch match here
-			ml = t_hash_table_lookup(c->viabranches, branch);
-			if (ml)
-				goto do_delete;
-		}
-
-		/* IMPORTANT!
-		 * last resort: try the from-tag, if we tried the to-tag before and see,
-		 * if the associated dialogue has an empty tag (unknown).
-		 * If that condition is met, then we delete the entire call.
-		 *
-		 * A use case for that is: `delete` done with from-tag and to-tag,
-		 * right away after an `offer` without the to-tag and without use of via-branch.
-		 * Then, looking up the offer side of the call through the from-tag
-		 * and then checking, if the call has not been answered (answer side has an empty to-tag),
-		 * gives a clue whether to delete an entire call. */
-		if (match_tag == totag) {
-			ml = call_get_monologue(c, fromtag);
-			if (ml) {
-				struct call_monologue * sub_ml = ml_medias_subscribed_to_single_ml(ml);
-				if (sub_ml && !sub_ml->tag.len)
-					goto do_delete;
-			}
-		}
-
-		ilog(LOG_INFO, "Tag '"STR_FORMAT"' in delete message not found, ignoring",
-				STR_FMT(match_tag));
-		goto err;
-	}
-
-do_delete:
 	c->destroyed = rtpe_now;
 
-	/* stop media player and all medias of ml.
-	 * same for media subscribers */
-	monologue_stop(ml, true);
+	// short-cut is possible only if there are no call ID aliases
+	if (c->callid_aliases.length != 0)
+		return call_delete_by_id(c, callid, ctx, delete_delay, stats);
+
+	IQUEUE_FOREACH(&c->monologues, ml)
+		monologue_stop(ml);
+
+	return call_do_delete_full(c, delete_delay);
+}
+
+
+// call must be locked in W and will be unlocked upon returning
+__attribute__((nonnull(1, 2)))
+static int call_delete_monologue(call_t *c, const str *callid, struct call_monologue *ml,
+		const str *fromtag, const str *totag,
+		ng_command_ctx_t *ctx, int64_t delete_delay,
+		bool stats)
+{
+	c->destroyed = rtpe_now;
+
+	monologue_stop(ml);
 
 	/* check, if we have some associated monologues left, which have own associations
 	 * which means they need a media to flow */
-	update = monologue_delete_iter(ml, delete_delay);
+	monologue_delete_iter(ml, delete_delay);
 
 	/* if there are no associated dialogs, which still require media, then additionally
 	 * ensure, whether we can afford to destroy the whole call now.
@@ -6525,54 +6632,111 @@ do_delete:
 	del_stop = call_monologues_associations_left(c);
 
 	if (!del_stop)
-		goto del_all;
+		return call_delete_full(c, callid, ctx, delete_delay, stats);
 
-	if (ctx)
+	if (ctx && stats)
 		ng_call_stats(ctx, c, fromtag, totag, NULL);
 
-	goto success_unlock;
-
-del_all:
-	if (ctx)
-		ng_call_stats(ctx, c, NULL, NULL, NULL);
-
-	for (__auto_type i = c->monologues.head; i; i = i->next) {
-		ml = i->data;
-		monologue_stop(ml, false);
-	}
-
-	c->destroyed = rtpe_now;
-
-	if (delete_delay > 0) {
-		ilog(LOG_INFO, "Scheduling deletion of entire call in %" PRId64 " seconds", delete_delay / 1000000L);
-		c->deleted_us = rtpe_now + delete_delay;
-		rwlock_unlock_w(&c->master_lock);
-	}
-	else {
-		ilog(LOG_INFO, "Deleting entire call");
-		rwlock_unlock_w(&c->master_lock);
-		call_destroy(c);
-		update = false;
-	}
-	goto success;
-
-success_unlock:
 	rwlock_unlock_w(&c->master_lock);
-success:
-	ret = 0;
-	goto out;
 
-err:
-	rwlock_unlock_w(&c->master_lock);
-	ret = -1;
-	goto out;
-
-out:
-	if (update)
-		redis_update_onekey(c, rtpe_redis_write);
+	redis_update_onekey(c, rtpe_redis_write);
 	obj_release(c);
 
-	return ret;
+	return 0;
+}
+
+
+// call must be locked in W and will be unlocked upon returning
+static int call_delete_by_id(call_t *c, const str *callid, ng_command_ctx_t *ctx, int64_t delete_delay,
+		bool stats)
+{
+	IQUEUE_FOREACH(&c->monologues, ml) {
+		if (str_cmp_str(&ml->call_id, callid))
+			continue;
+
+		monologue_stop(ml);
+		monologue_delete_iter(ml, delete_delay);
+	}
+
+	if (!call_monologues_associations_left(c))
+		return call_do_delete_full(c, delete_delay);
+
+	rwlock_unlock_w(&c->master_lock);
+
+	redis_update_onekey(c, rtpe_redis_write);
+	obj_release(c);
+
+	return 0;
+}
+
+
+// call must be locked in W.
+// unlocks the call and releases the reference prior to returning, even on error.
+int call_delete_branch(call_t *c, const str *callid, const str *branch,
+	const str *fromtag, const str *totag, ng_command_ctx_t *ctx, int64_t delete_delay,
+	bool stats)
+{
+	const str *match_tag;
+
+	if (delete_delay < 0)
+		delete_delay = rtpe_config.delete_delay_us;
+	else
+		delete_delay *= 1000000L;
+
+	IQUEUE_FOREACH(&c->monologues, ml) {
+		ml->terminated = rtpe_now;
+		ml->term_reason = REGULAR;
+	}
+
+	if (!fromtag || !fromtag->len)
+		return call_delete_full(c, callid, ctx, delete_delay, stats);
+
+	if ((!totag || !totag->len) && branch && branch->len) {
+		// try a via-branch match
+		__auto_type ml = t_hash_table_lookup(c->viabranches, branch);
+		if (ml)
+			return call_delete_monologue(c, callid, ml, fromtag, totag, ctx, delete_delay, stats);
+	}
+
+	match_tag = (totag && totag->len) ? totag : fromtag;
+
+	__auto_type ml = call_get_monologue(c, match_tag);
+	if (ml)
+		return call_delete_monologue(c, callid, ml, fromtag, totag, ctx, delete_delay, stats);
+
+	if (branch && branch->len) {
+		// also try a via-branch match here
+		ml = t_hash_table_lookup(c->viabranches, branch);
+		if (ml)
+			return call_delete_monologue(c, callid, ml, fromtag, totag, ctx, delete_delay, stats);
+	}
+
+	/* IMPORTANT!
+	 * last resort: try the from-tag, if we tried the to-tag before and see,
+	 * if the associated dialogue has an empty tag (unknown).
+	 * If that condition is met, then we delete the entire call.
+	 *
+	 * A use case for that is: `delete` done with from-tag and to-tag,
+	 * right away after an `offer` without the to-tag and without use of via-branch.
+	 * Then, looking up the offer side of the call through the from-tag
+	 * and then checking, if the call has not been answered (answer side has an empty to-tag),
+	 * gives a clue whether to delete an entire call. */
+	if (match_tag == totag) {
+		ml = call_get_monologue(c, fromtag);
+		if (ml) {
+			struct call_monologue *sub_ml = ml_medias_subscribed_to_single_ml(ml);
+			if (sub_ml && !sub_ml->tag.len)
+				return call_delete_monologue(c, callid, ml, fromtag, totag, ctx, delete_delay, stats);
+		}
+	}
+
+	ilog(LOG_INFO, "Tag '" STR_FORMAT "' in delete message not found, ignoring",
+			STR_FMT(match_tag));
+
+	rwlock_unlock_w(&c->master_lock);
+	obj_release(c);
+
+	return -1;
 }
 
 
@@ -6584,7 +6748,7 @@ int call_delete_branch_by_id(const str *callid, const str *branch,
 		ilog(LOG_INFO, "Call-ID to delete not found");
 		return -1;
 	}
-	return call_delete_branch(c, branch, fromtag, totag, ctx, delete_delay);
+	return call_delete_branch(c, callid, branch, fromtag, totag, ctx, delete_delay, false);
 }
 
 struct call_media *call_make_transform_media(struct call_monologue *ml, const str *type, enum media_type type_id,
@@ -6635,7 +6799,7 @@ bool monologue_transform(struct call_monologue *ml, sdp_ng_flags *flags, medias_
 		// subscribe to itself
 		add_media_subscription(m, m, NULL);
 
-		__auto_type ps = m->streams.head->data;
+		__auto_type ps = m->streams.head;
 		ps->advertised_endpoint = ps->endpoint = media->destination;
 		__add_sink_handler(&ps->rtp_sinks, ps, NULL);
 
@@ -6661,17 +6825,17 @@ static bool monologue_call_create_media(struct call_monologue *ml, sdp_ng_flags 
 	bf_set(&m->media_flags, MEDIA_FLAG_SEND | MEDIA_FLAG_RECV
 			| MEDIA_FLAG_SETUP_ACTIVE | MEDIA_FLAG_SETUP_PASSIVE
 			| MEDIA_FLAG_DTLS | MEDIA_FLAG_SDES);
+	if (flags->dtls_off)
+		MEDIA_CLEAR(m, DTLS);
+	if (flags->sdes_off)
+		MEDIA_CLEAR(m, SDES);
 
 	__rtcp_mux_set(flags, m);
 	media_init_from_flags(m, flags);
 	media_set_audio_player(m, flags);
 	media_gen_media_id(m, flags);
-	if (flags->ice_option == ICE_FORCE)
-		MEDIA_SET(m, ICE);
-	if (flags->trickle_ice)
-		MEDIA_SET(m, TRICKLE_ICE);
-	if (flags->ice_lite_option == ICE_LITE_FWD)
-		MEDIA_SET(m, ICE_LITE_SELF);
+
+	ice_set_options(flags, m, false);
 
 	m->desired_family = flags->address_family;
 
@@ -6681,7 +6845,7 @@ static bool monologue_call_create_media(struct call_monologue *ml, sdp_ng_flags 
 	codec_store_create(&m->codecs, codecs);
 	codec_store_strip(&m->codecs, &flags->codec_strip, flags->codec_except);
 
-	if (m->type_id == MT_AUDIO)
+	if (m->type_id == MT_AUDIO || m->type_id == MT_VIDEO)
 		codec_store_synthesise_basic(&m->codecs, "create media");
 
 	__generate_crypto(flags, m, NULL);
@@ -6692,40 +6856,54 @@ static bool monologue_call_create_media(struct call_monologue *ml, sdp_ng_flags 
 
 	if (!__get_endpoint_map(m, num_ports, NULL, NULL, true))
 		return false;
+	__endpoint_map_want_port(m->endpoint_map, flags->local_ports, m->index - 1);
 	__num_media_streams(m, num_ports);
 
 	if (!__init_streams(m, NULL, flags))
 		return false;
 	__ice_init(m);
 
+	return true;
+}
+
+bool monologue_call_create(struct call_monologue *ml, sdp_ng_flags *flags) {
+	if (!flags->medias.length) {
+		// default: one audio media
+		if (!monologue_call_create_media(ml, flags, STR_PTR("audio"), 1, NULL))
+			return false;
+	}
+	else {
+		unsigned int idx = 1;
+
+		for (auto_iter(l, flags->medias.head); l; l = l->next) {
+			__auto_type m = l->data;
+			bool ok = monologue_call_create_media(ml, flags, &m->type, idx++, &m->codec_list);
+			if (!ok)
+				return false;
+		}
+	}
+
+	monologue_bundle_offer(ml, flags);
+	monologue_bundle_check_consistency(ml);
+	monologue_bundle_check_heads(ml);
+
 	if (!monologue_open_ports(ml)) {
 		ilog(LOG_ERR, "Error allocating media ports");
 		return false;
 	}
+
+	monologue_bundle_set_fds(ml);
+	monologue_bundle_set_sinks(ml);
 
 	monologue_media_start(ml);
 
 	return true;
 }
 
-bool monologue_call_create(struct call_monologue *ml, sdp_ng_flags *flags) {
-	if (!flags->medias.length) // default: one audio media
-		return monologue_call_create_media(ml, flags, STR_PTR("audio"), 1, NULL);
-
-	unsigned int idx = 1;
-
-	for (auto_iter(l, flags->medias.head); l; l = l->next) {
-		__auto_type m = l->data;
-		bool ok = monologue_call_create_media(ml, flags, &m->type, idx++, &m->codec_list);
-		if (!ok)
-			return false;
-	}
-
-	return true;
-}
-
 
 bool monologue_call_create_answer(struct call_monologue *ml, sdp_ng_flags *flags, sdp_streams_q *streams) {
+	__call_monologue_init_from_flags(ml, NULL, flags);
+
 	g_auto(str_ht) mid_tracker = str_ht_new();
 
 	for (__auto_type l = streams->head; l; l = l->next)
@@ -6761,6 +6939,8 @@ bool monologue_call_create_answer(struct call_monologue *ml, sdp_ng_flags *flags
 		bf_copy(&media->media_flags, MEDIA_FLAG_RECV, &sp->sp_flags, SP_FLAG_SEND);
 		bf_copy(&media->media_flags, MEDIA_FLAG_SEND, &sp->sp_flags, SP_FLAG_RECV);
 
+		ice_accept(flags, media, sp);
+
 		MEDIA_SET(media, INITIALIZED);
 
 		rtp_payload_type *pref_dest_codec = NULL;
@@ -6782,6 +6962,8 @@ bool monologue_call_create_answer(struct call_monologue *ml, sdp_ng_flags *flags
 		sdp_sp_move(&media->sp, sp);
 	}
 
+	monologue_media_start(ml);
+
 	return true;
 }
 
@@ -6798,5 +6980,67 @@ void call_q_unlock_release(call_q *calls) {
 		if (!call)
 			continue;
 		call_unlock_release(call);
+	}
+}
+
+
+static void checkpoint_clear_snapshot(struct call_checkpoint *cp) {
+	redis_snapshot_free(&cp->snapshot);
+	cp->pending = false;
+}
+
+static void checkpoint_offer_one(call_t *call, struct call_monologue *ml, bool enable) {
+	if (!ml)
+		return;
+	if (!ml->checkpoint) {
+		if (!enable)
+			return;
+		ml->checkpoint = g_new0(__typeof(*ml->checkpoint), 1);
+	}
+	// consecutive offers belong to the same uncommitted exchange: keep the
+	// committed snapshot, or a later rollback restores a rejected offer
+	if (ml->checkpoint->pending)
+		return;
+	checkpoint_clear_snapshot(ml->checkpoint);
+	ml->checkpoint->snapshot = redis_snapshot_encode(call, ml);
+	ml->checkpoint->pending = true;
+}
+
+void call_checkpoint_offer(call_t *call, struct call_monologue *offerer,
+		struct call_monologue *answerer, bool enable)
+{
+	// a dialogue is tracked if either side is, so both are checkpointed together
+	bool tracked = enable
+			|| (offerer && offerer->checkpoint)
+			|| (answerer && answerer->checkpoint);
+	checkpoint_offer_one(call, offerer, tracked);
+	checkpoint_offer_one(call, answerer, tracked);
+}
+
+static void checkpoint_commit_one(struct call_monologue *ml) {
+	if (ml && ml->checkpoint && ml->checkpoint->pending)
+		checkpoint_clear_snapshot(ml->checkpoint);
+}
+
+void call_checkpoint_answer(call_t *call, struct call_monologue *a, struct call_monologue *b) {
+	checkpoint_commit_one(a);
+	checkpoint_commit_one(b);
+}
+
+int call_checkpoint_rollback(call_t *call, struct call_monologue *a, struct call_monologue *b) {
+	if (!redis_snapshot_apply(call, a, b))
+		return 0;
+
+	call->last_signal_us = rtpe_now;
+	return 1;
+}
+
+void call_checkpoint_free_all(call_t *call) {
+	IQUEUE_FOREACH(&call->monologues, ml) {
+		if (!ml->checkpoint)
+			continue;
+		redis_snapshot_free(&ml->checkpoint->snapshot);
+		g_free(ml->checkpoint);
+		ml->checkpoint = NULL;
 	}
 }

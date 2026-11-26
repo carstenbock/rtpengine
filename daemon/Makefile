@@ -4,7 +4,13 @@ export top_srcdir = ..
 
 include ../lib/deps.Makefile
 
+ifeq (,$(filter pkg.ngcp-rtpengine.no-transcoding pkg.rtpengine.no-transcoding,$(DEB_BUILD_PROFILES)))
 with_transcoding ?= yes
+else
+with_transcoding ?= no
+endif
+
+export with_transcoding
 
 include ../lib/flags.Makefile
 
@@ -24,6 +30,7 @@ CFLAGS += $(CFLAGS_LIBAVCODEC)
 CFLAGS += $(CFLAGS_LIBAVFORMAT)
 CFLAGS += $(CFLAGS_LIBAVUTIL)
 CFLAGS += $(CFLAGS_LIBSWRESAMPLE)
+CFLAGS += $(CFLAGS_LIBSWSCALE)
 CFLAGS += $(CFLAGS_LIBAVFILTER)
 CFLAGS += $(CFLAGS_SPANDSP)
 CFLAGS += $(CFLAGS_OPUS)
@@ -57,6 +64,7 @@ LDLIBS += $(LDLIBS_LIBAVCODEC)
 LDLIBS += $(LDLIBS_LIBAVFORMAT)
 LDLIBS += $(LDLIBS_LIBAVUTIL)
 LDLIBS += $(LDLIBS_LIBSWRESAMPLE)
+LDLIBS += $(LDLIBS_LIBSWSCALE)
 LDLIBS += $(LDLIBS_LIBAVFILTER)
 LDLIBS += $(LDLIBS_SPANDSP)
 LDLIBS += $(LDLIBS_OPUS)
@@ -67,6 +75,9 @@ ifeq ($(with_transcoding),yes)
 CFLAGS += $(CFLAGS_BCG729)
 LDLIBS += $(LDLIBS_BCG729)
 
+CFLAGS += $(CFLAGS_CODEC2)
+LDLIBS += $(LDLIBS_CODEC2)
+
 CFLAGS += $(CFLAGS_CODEC_CHAIN)
 LDLIBS += $(LDLIBS_CODEC_CHAIN)
 endif
@@ -74,19 +85,26 @@ endif
 CFLAGS += $(CFLAGS_MQTT)
 LDLIBS += $(LDLIBS_MQTT)
 
-SRCS := main.c kernel.c helpers.c control_tcp.c call.c control_udp.c redis.c \
+CFLAGS += $(CFLAGS_LIBHIREDIS_SSL)
+LDLIBS += $(LDLIBS_LIBHIREDIS_SSL)
+
+SRCS := main.c kernel.c helpers.c control_tcp.c call.c control_udp.c redis.c redis_sentinel.c \
 		cookie_cache.c udp_listener.c control_ng_flags_parser.c control_ng.c sdp.strhash.c stun.c rtcp.c \
 		crypto.c rtp.c call_interfaces.c dtls.c log.c cli.strhash.c graphite.c ice.c \
 		media_socket.c homer.c recording.c statistics.c cdr.c ssrc.c iptables.c tcp_listener.c \
 		codec.c load.c dtmf.c timerthread.c media_player.c jitter_buffer.c t38.c websocket.c \
-		mqtt.c janus.strhash.c audio_player.c arena.c ng_client.c call_flags.strhash.c
+		mqtt.c janus.strhash.c audio_player.c memory_arena.c ng_client.c call_flags.strhash.c \
+		common.c
 ifneq ($(without_nftables),yes)
 SRCS += nftables.c
 endif
 LIBSRCS := loglib.c auxlib.c rtplib.c str.c socket.c streambuf.c ssllib.c dtmflib.c mix_buffer.c poller.c \
 		bufferpool.c bencode.c netfilter_api.c
+LIBSRCS += arena.c
 ifeq ($(with_transcoding),yes)
-LIBSRCS += codeclib.strhash.c resample.c
+LIBSRCS += codeclib.c resample.c cchain.c
+LIBSRCS += rescale.c
+LIBSRCS += $(CODEC_SRCS)
 LIBASM := mvr2s_x64_avx2.S mvr2s_x64_avx512.S mix_in_x64_avx2.S mix_in_x64_avx512bw.S mix_in_x64_sse2.S
 endif
 ifneq ($(have_liburing),yes)

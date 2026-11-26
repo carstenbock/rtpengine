@@ -337,24 +337,6 @@ Optionally included keys are:
 
 		Reverts the `passive` setting. Only useful if the `dtls-passive` config option is set.
 
-* `DTLS-reverse`
-
-	Contains a string and influences the behaviour of DTLS-SRTP. Unlike the regular `DTLS` flag, this one
-	is used to control behaviour towards DTLS that was offered to *rtpengine*. In particular, if `passive`
-	mode is used, it prevents *rtpengine* from prematurely sending active DTLS connection attempts.
-	Possible values are:
-
-	- `passive`
-
-		Instructs *rtpengine* to prefer the passive (i.e. server) role for the DTLS
-		handshake. The default is to take the active (client) role if possible. This is useful in cases
-		where the SRTP endpoint isn't able to receive or process the DTLS handshake packets, for example
-		when it's behind NAT or needs to finish ICE processing first.
-
-	- `active`
-
-		Reverts the `passive` setting. Only useful if the `dtls-passive` config option is set.
-
 * `DTLS-fingerprint`
 
 	Contains a string and is used to select the hashing function to generate the DTLS fingerprint
@@ -438,22 +420,35 @@ Optionally included keys are:
 	received RTCP packets will not simply be passed through as usual, but
 	instead will be consumed, and instead *rtpengine* will generate its own
 	RTCP packets to send to the RTP peers. This flag will be effective for
-	both sides of a call.
+	both sides of a call. If Homer is configured, the generated RTCP reports
+    are also sent to Homer (even when no original RTCP was received).
 
 * `ICE`
 
-	Contains a string which must be one of the following values:
+    Contains a list of strings, or alternatively a single string, each of which
+    must be one of the following values:
 
-	With `remove`, any ICE attributes are stripped from the SDP body. Also
-	see the flag `reject ICE` to effect an early removal of ICE support
-	during an `offer`.
+	With `remove`, any ICE attributes are stripped from the SDP body.
 
 	With `force`, ICE attributes are first stripped, then new attributes are
 	generated and inserted, which leaves the media proxy as the only ICE candidate.
 
+    With `reject`, ICE attributes in a received offer are ignored and the SDP
+    is treated as a non-ICE SDP, leading to ICE being rejected in the
+    respective answer. This replaces the legacy `reject-ICE` flag, as well as
+    using `ICE=remove` in an answer.
+
 	With `default`, the behaviour will be the same as with `force` if the incoming SDP already
 	had ICE attributes listed. If the incoming SDP did not contain ICE attributes, then no
 	ICE attributes are added.
+
+    For `answer` messages, an endpoint must not negotiate ICE that was absent
+    from the corresponding offer. Prefer `ICE=default` when handling an answer
+    from a peer which might not support ICE. `ICE=force` on an answer cannot
+    invent ICE support when no ICE was offered on that leg. Similarily,
+    `ICE=remove` on an answer cannot reliably abort ICE processing, as ICE may
+    already be in flight at that point or may even have completed and converged
+    on a different RTP endpoint.
 
 	With `force-relay`, existing ICE candidates are left in place except `relay`
 	type candidates, and *rtpengine* inserts itself as a `relay` candidate. It will also leave SDP
@@ -464,7 +459,17 @@ Optionally included keys are:
 	low-priority candidate. This used to be the default behaviour in previous versions of
 	*rtpengine*.
 
+    Adding `trickle` to the list of strings is identical to using the `trickle
+    ICE` flag described below.
+
 	The default behaviour (no `ICE` key present at all) is the same as `default`.
+
+    To influence behaviour related to ICE-lite, flags can be included in this
+    list here instead of using the separate `ICE-lite=` option. For example,
+    instead of using `ICE-lite=both`, the flag `lite-both` can be included in
+    this list.
+
+    Adding `ice2` to the list will advertise support for ICE2 in an outgoing offer.
 
 	This flag operates independently of the `replace` flags.
 
@@ -504,6 +509,28 @@ Optionally included keys are:
 	A custom free-form string which *rtpengine* remembers for this participating endpoint and reports
 	back in logs and statistics output. For some commands (e.g. `block media`) the given label is not
 	used to set the label of the call participant, but rather to select an existing call participant.
+
+* `local-port` or `from-local-port`
+
+	The local port to use for a media section, instead of one taken from the port
+	pool: `local-port` for the side facing the recipient of the message (the port
+	that appears in the SDP returned by *rtpengine*), `from-local-port` for the side
+	facing its sender (in an `offer`, the port that will later appear in the SDP of
+	the answer). Either an integer, which applies to the first media section, or a
+	list of integers, one per media section of the received SDP in order, where `0`
+	means "any port". When RTCP is not multiplexed, RTCP uses the next port up.
+
+	This is meant for a controller that manages the media ports itself, for example
+	one that has already announced the ports to the remote side. The port can be
+	outside of the configured port range. A requested port only applies when
+	*rtpengine* opens the ports for a media section for the first time, typically in
+	the initial `offer`; for media that has its ports already, it is ignored. If the
+	port cannot be opened, the request fails.
+
+	`local-port` is supported by every message that opens ports for a media section
+	(`offer`, `answer`, `publish`, `subscribe request` and `create`).
+	`from-local-port` only applies to `offer` and `answer`, the only messages with a
+	sending side to open ports for.
 
 * `media address`
 
@@ -791,6 +818,18 @@ Optionally included keys are:
 		Flag usage example:
 		`SDES-offerer_pref:AES_256_CM_HMAC_SHA;AES_256_CM_HMAC_SHA1_32;`
 
+	- `key-`*SUITE*`:`*KEY*
+
+		Use the given master key and salt for the crypto suite *SUITE* on the side
+		facing the recipient of the message, i.e. the key in the `a=crypto` line for
+		that suite in the SDP returned by *rtpengine*, instead of a generated key or one
+		copied from the received SDP. *KEY* is the base64 encoded concatenation of the
+		master key and the master salt, as in the `inline:` key parameter of an
+		`a=crypto` attribute. Can be given once per crypto suite. Example:
+		`SDES-key-AES_CM_128_HMAC_SHA1_80:PS1uQCVeeCFCanVmcjkpPywjNWhcYD0mXXtxaVBR`
+
+		This is meant for a controller which allocates the SRTP keys itself.
+
 	- `pad`
 
 		RFC 4568 (section 6.1) is somewhat ambiguous regarding the base64 encoding format of
@@ -832,6 +871,12 @@ Optionally included keys are:
 		*rtpengine* responds with the string `load limit` in the `result` key of the response
 		dictionary. The response dictionary may also contain the optional key `message` with
 		an explanatory string. No other key is required in the response dictionary.
+
+	* `rollback`
+
+		Indicates that the controlling SIP proxy understands the `rollback`
+		message. If `rollback` is listed, *rtpengine* includes it in a
+		`supported` list in the response.
 
 * `to-interface`
 
@@ -1298,12 +1343,6 @@ Spaces in each string may be replaced by hyphens.
     validating the authentication tag in the process, and discarding packets
     without a valid tag.
 
-* `reject ICE`
-
-	Useful for `offer` messages that advertise support for ICE.
-	Instructs *rtpengine* to reject the offered ICE. This is
-	similar to using `ICE=remove` in the respective `answer`.
-
 * `reset`
 
 	This causes *rtpengine* to un-learn certain aspects of the RTP endpoints involved, such as
@@ -1367,6 +1406,40 @@ Spaces in each string may be replaced by hyphens.
     Legacy alias for `extmap=[strip=[all]]` to remove all `a=rtpmap` attributes
     from the outgoing SDP.
 
+* `force strip extmap`
+
+    Process RTP header extensions of forwarded media even if no header
+    extensions were negotiated in the SDP. Normally, RTP header extensions
+    are passed through untouched if neither side included any `a=extmap`
+    attributes. With this flag set, header extensions that were not
+    negotiated are removed from forwarded RTP. Once set, the flag remains
+    in effect for the lifetime of the call.
+
+* `fixed egress SSRC`
+
+    Pick an SSRC for each media at signalling time and use it for all RTP sent
+    towards that media, instead of passing through the SSRC that the other side
+    happens to be sending. The chosen values are returned in the response, and
+    they stay in place for the lifetime of the call, so a source that changes
+    its own SSRC mid-call is still forwarded under the same one, with the
+    sequence numbering carried across the change.
+
+    The same values are reported per media in the `query` response.
+
+    Intended for feeding media into a system that has to bind a receiver to an
+    SSRC up front, such as a WebRTC selective forwarding unit.
+
+* `stop on ingress`
+
+    Only useful for `play media` NG requests. With this option,
+    the `play media` plays the media to the selected call party, but only until
+    a real media for that party arrives (even a single RTP packet from the previously learned source).
+    Thus, as soon as the first RTP packet from the called call party (which would be forwarded to the
+    selected party) is received, the playback is stopped right away and the media forwarding
+    is then resumed (the same way as with a `stop media` message). It implies to `block
+    egress`, so the other parties media is not heard while the playback is
+    ongoing. See the `play media` message for all other details.
+
 * `strict source`
 
 	Normally, *rtpengine* attempts to learn the correct endpoint address for every stream during
@@ -1377,6 +1450,19 @@ Spaces in each string may be replaced by hyphens.
 	and port of incoming packets after the learning phase and compare them with the endpoint
 	address that has been learned before. If there's a mismatch, the packet will be dropped and
 	not forwarded.
+
+* `track state`
+
+	Enables rollback checkpoints for the selected dialogue. Before applying an
+	`offer`, *rtpengine* records the media state from the last completed
+	offer/answer exchange. A successful `answer` commits the exchange and
+	discards the pending checkpoint. Once enabled, subsequent offers for the
+	dialogue are checkpointed without repeating the flag. The spelling
+	`track-state` is equivalent.
+
+	Checkpointing is opt-in because a pending checkpoint retains media and
+	cryptographic configuration. Calls that do not use this flag do not retain
+	that state.
 
 * `trickle ICE`
 
@@ -1794,8 +1880,14 @@ An example of a complete `offer` request dictionary could be (SDP body abbreviat
 	"ICE": "force", "transport protocol": "RTP/SAVPF", "media address": "2001:d8::6f24:65b",
 	"DTLS": "passive" }
 
-A response message contains only the key `sdp` in addition to `result`, which contains the re-written
-SDP body that the SIP proxy should insert into the SIP message.
+A response message contains the key `sdp` in addition to `result`, which contains the re-written
+SDP body that the SIP proxy should insert into the SIP message. If `supports`
+requested a supported extension, the response can also contain a `supported`
+list.
+
+With `fixed egress SSRC` set, the response also contains `egress SSRC`, a list with
+one entry per `m=` section of the returned SDP, in the same order. Each entry gives
+the `index` and `type` of the media along with the `SSRC` chosen for it.
 
 Example response:
 
@@ -1838,6 +1930,70 @@ the `direction` key in the `answer` message.
 
 The reply message is identical as in the `offer` reply.
 
+## `rollback` Message
+
+The `rollback` message restores a dialogue to the media state from its last
+completed offer/answer exchange without deleting the call. It is intended for
+use when an SDP offer has already been applied by *rtpengine* but the remote
+endpoint subsequently rejects the signalling transaction. The signalling
+element must issue the message explicitly; *rtpengine* does not observe SIP
+transaction outcomes.
+
+The request must contain `call-id`, `from-tag`, and `to-tag`. It may also
+contain:
+
+* `via-branch`
+
+	Selects a particular fork using the same dialogue matching rules as other
+	NG messages.
+
+The successful response contains `rolled-back`, set to `1` if a pending
+checkpoint was restored or `0` if there was none outstanding. Repeating a
+successful rollback is therefore safe and returns `rolled-back: 0`.
+
+Each side of a dialogue holds at most one outstanding checkpoint. Offers that
+arrive before an exchange completes belong to the same uncommitted exchange and
+keep the existing snapshot, so a rollback returns to the last completed
+offer/answer rather than to an intermediate one. A signalling element should
+not therefore issue a new offer for a dialogue while a rollback for it is still
+in flight: the rollback restores the last completed state and the newer offer is
+undone with it.
+
+Rollback restores addresses and ports, codecs and payload mappings, transport
+profile, media direction, and SDES configuration including keys. ICE
+credentials are restored and connectivity checks reconstruct candidate-pair
+and nomination state. DTLS fingerprint, TLS ID, and setup/role configuration
+are restored, but the live OpenSSL association is not serializable and must
+perform a new handshake.
+
+State the rejected offer introduced is removed as well as overwritten. An offer
+that upgraded a media to DTLS-SRTP, for example, leaves behind no TLS ID,
+fingerprint or SRTP context once it has been rolled back.
+
+Where a call has been forked, the offering side is shared between the branches.
+Its checkpoint is taken once, before the first uncommitted offer, so rolling
+back one branch does not disturb what rolling back another has already
+restored.
+
+Merging calls, as `connect` and `mesh` do, discards any outstanding checkpoint.
+The merged call renumbers the state a snapshot refers to, so a rollback after a
+merge reports none outstanding.
+
+Sockets and endpoint maps allocated for a rejected offer are not released by a
+rollback. The media is returned to the sockets it was using, and the surplus is
+reclaimed with the call.
+
+When calls are restored from Redis, checkpoint data is auxiliary: a checkpoint
+that cannot be read is discarded in full while the call itself is restored
+without rollback capability.
+
+Example request and response:
+
+	{ "command": "rollback", "call-id": "cfBXzDSZqhYNcXM",
+	  "from-tag": "mS9rSAn0Cr", "to-tag": "yB3KjLa9" }
+
+	{ "result": "ok", "rolled-back": 1 }
+
 ## `delete` Message
 
 The `delete` message must contain at least the keys `call-id` and `from-tag` and may optionally include
@@ -1850,6 +2006,12 @@ of zero or more strings. The following flags are defined:
 	(such as unknown call-ID) shall
 	result in an error reply (i.e. `"result": "error"`). The default is to reply with a warning only
 	(i.e. `"result": "ok", "warning": ...`).
+
+* `fast`
+
+    Omit adding statistics to the response message. This makes processing of
+    the delete message more light-weight and produces a smaller response
+    message, which is beneficial if the statistics aren't needed.
 
 * `to-tag`
 
@@ -1940,10 +2102,43 @@ The response dictionary contains the following keys:
 			If the protocol is recognized by *rtpengine*, this string contains it.
 			Usually `RTP/AVP` or `RTP/SAVPF`.
 
+		+ `fixed egress SSRC`
+
+			The SSRC used for all RTP sent towards this media, if the
+			`fixed egress SSRC` flag was given. Reported as soon as the flag
+			takes effect, before any media has been forwarded.
+
 		+ `flags`
 
 			A list of strings containing various status flags. Contains zero of more
 			of: `initialized`, `rtcp-mux`, `DTLS-SRTP`, `SDES`, `passthrough`, `ICE`.
+
+		+ `ingress SSRCs` and `egress SSRCs`
+
+			Lists of dictionaries, one for each SSRC received from (ingress) or
+			sent to (egress) this media. Each contains the keys `SSRC`,
+			`bytes`, `packets`, `last RTP timestamp` and `last RTP seq`.
+			Ingress entries of SSRCs which sent RTCP receiver reports
+			additionally contain MOS statistics (`average MOS`, `lowest MOS`,
+			`highest MOS`, `MOS progression`).
+
+			Ingress entries also contain values measured locally from the
+			received RTP itself, which are therefore available per call leg
+			even if no RTCP is present:
+
+			- `cumulative loss`: number of packets lost, based on gaps in the
+			  RTP sequence numbers. A packet is counted as lost once it falls
+			  out of a 32-packet reordering window. Bursts of loss of about
+			  32 packets or more are only approximated, and a jump of more
+			  than 256 is treated as a sequence reset and not counted.
+
+			- `jitter`: RFC 3550 interarrival jitter in milliseconds. Missing
+			  if the clock rate of the payload type is not known.
+
+			Packets forwarded by the kernel module are included only if it
+			measures RTP statistics, which is the case with `measure-rtp`
+			enabled (or with RTCP generation or MQTT publishing active).
+			Otherwise only packets handled in userspace are accounted for.
 
 		+ `streams`
 
@@ -2320,6 +2515,19 @@ Media files can be provided through one of these keys:
 
 	Contains an integer. The start frame position to begin the playback from.
 
+With the `stop on ingress` flag present, the playback is replacing media from the other call parties only
+for as long as there is no real media coming. A typical use case is an emulation of ringback tone towards
+a caller while the callee has advertised the early media (e.g. `183` with SDP),
+but in fact it is rather unknown whether it actually sends any (expected to not receive any single RTP packet).
+Media from the other parties is blocked (`block egress` is implied) for a while, and then the first RTP packet
+received from any of them (which would be then forwarded to the selected participant), stops the ongoing playback
+and the media forwarding resumes. This packet itself, as well as the packets received before the playback is fully
+stopped (typically it takes few ms), are not forwarded. Important, RTCP packets don't stop the playback.
+Media that is being forwarded by the kernel module at the moment doesn't stop the playback, as it is not seen by the daemon.
+But this doesn't happen as long as the selected participant is the only destination of that media, as blocked
+destinations are excluded from kernel forwarding. Then later, any media that arrives after the playback
+has been stopped is forwarded as usual (so in kernel space) and a later `stop media` message for the same participant is harmless.
+
 In addition to the `result` key, the response dictionary may contain the key `duration` if the length of
 the media file could be determined. The duration is given as in integer representing milliseconds.
 
@@ -2496,6 +2704,11 @@ command. Sample return dictionary:
 	      "relayedpacketerrors": 0,
 	      "zerowaystreams": 0,
 	      "onewaystreams": 0,
+	      "rediswriteerrors": 0,
+	      "redisrepairedwrites": 0,
+	      "redisresyncs": 0,
+	      "redisresynccalls": 0,
+	      "redisresyncdeletes": 0,
 	      "avgcallduration": "0.000000"
 	    },
 	    "intervalstatistics": {
@@ -2682,7 +2895,9 @@ An optional key `source-call-id` can be given to identify the source
 participant in a different call. In this case both calls are merged internally
 before creating the injection.
 
-The command currently applies to audio media only.
+The command currently applies to audio media only. Mixing requires transcoding
+support and uses the audio player with the configured `--audio-buffer-length`
+and `--audio-buffer-delay` settings.
 
 Example:
 
@@ -2699,6 +2914,11 @@ Example:
 ## `inject stop` Message
 
 Stops one-way media injection previously started by `inject start`.
+
+Deleting the source participant or removing the injection with `unsubscribe`
+also stops the injection. Other injections and active media playback are
+preserved. The implicitly enabled audio player is stopped when no longer needed;
+independent audio-player settings continue to apply.
 
 The same participant selection keys as for `inject start` must be provided:
 

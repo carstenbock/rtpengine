@@ -54,7 +54,7 @@ static const char* const _ng_basic_errors[] = {
 };
 
 static void ng_stats_ssrc(const ng_parser_t *parser, parser_arg dict, parser_arg list,
-		const struct ssrc_hash *ht);
+		const struct ssrc_hash *ht, const struct call_media *rx_media);
 static void call_set_dtmf_block(call_t *call, struct call_monologue *monologue, sdp_ng_flags *flags);
 
 
@@ -78,7 +78,7 @@ static str streams_print(medias_arr *s, int start, int end, const char *prefix, 
 			ilog(LOG_WARNING, "Media has no streams");
 			break;
 		}
-		ps = media->streams.head->data;
+		ps = media->streams.head;
 
 		if (format == SAF_TCP)
 			call_stream_address(o, ps, format, NULL, true);
@@ -151,7 +151,7 @@ fail:
 
 static void updated_created_from(call_t *c, const char *addr) {
 	if (!c->created_from.len && addr)
-		c->created_from = call_str_cpy_c(addr);
+		c->created_from = memory_arena_str_cpy_c_lw(addr);
 }
 
 static str call_update_lookup_udp(char **out, enum ng_opmode opmode, const char* addr) {
@@ -180,7 +180,7 @@ static str call_update_lookup_udp(char **out, enum ng_opmode opmode, const char*
 
 	updated_created_from(c, addr);
 
-	if (call_get_mono_dialogue(monologues, c, &fromtag, &totag, NULL, NULL, NULL))
+	if (call_get_mono_dialogue(monologues, c, &callid, &fromtag, &totag, NULL, NULL, NULL))
 		goto ml_fail;
 
 	struct call_monologue *from_ml = monologues[0];
@@ -339,7 +339,7 @@ static str call_request_lookup_tcp(char **out, enum ng_opmode opmode) {
 		str_swap(&fromtag, &totag);
 	}
 
-	if (call_get_mono_dialogue(monologues, c, &fromtag, &totag, NULL, NULL, NULL)) {
+	if (call_get_mono_dialogue(monologues, c, &callid, &fromtag, &totag, NULL, NULL, NULL)) {
 		ilog(LOG_WARNING, "Invalid dialogue association");
 		goto out2;
 	}
@@ -612,7 +612,7 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 	updated_created_from(call, addr);
 
 	if (flags.xmlrpc_callback.len)
-		call->xmlrpc_callback = call_str_cpy(&flags.xmlrpc_callback);
+		memory_arena_str_cpy_free(&call->xmlrpc_callback, &flags.xmlrpc_callback);
 	if (flags.dtmf_log_dest.address.family)
 		call->dtmf_log_dest = flags.dtmf_log_dest;
 
@@ -621,7 +621,7 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 	call_ngb_hold_ref(call, ctx->ngbuf);
 
 	errstr = "Invalid dialogue association";
-	if (call_get_mono_dialogue(monologues, call, &flags.from_tag, &flags.to_tag,
+	if (call_get_mono_dialogue(monologues, call, &flags.call_id, &flags.from_tag, &flags.to_tag,
 			flags.via_branch.s ? &flags.via_branch : NULL, &flags,
 			streams.length ? &streams.head->data->rtp_endpoint : NULL)) {
 		goto out;
@@ -647,15 +647,23 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 		call_set_dtmf_block(call, from_ml, &flags);
 
 	if (flags.alias_key == AK_SDP)
-		t_hash_table_insert(call->sdps, call_str_dup(&sdp), from_ml);
+		t_hash_table_replace(call->sdps, memory_arena_str_dup_lw(&sdp), from_ml);
 	else if (flags.alias_key == AK_ADDRESS && streams.length && streams.head->data->rtp_endpoint.port)
 		t_hash_table_insert(call->endpoints, memory_arena_objdup(streams.head->data->rtp_endpoint),
 				from_ml);
+
+	if (flags.opmode == OP_OFFER) {
+		// opened before SDP processing, to capture the pre-offer state. left
+		// pending if the offer is rejected: it's still the committed state
+		call_checkpoint_offer(call, from_ml, to_ml, flags.track_state);
+	}
 
 	struct recording *recording = NULL;
 
 	/* offer/answer model processing */
 	if ((ret = monologue_offer_answer(monologues, &streams, &flags)) == 0) {
+		if (flags.opmode == OP_ANSWER)
+			call_checkpoint_answer(call, from_ml, to_ml);
 		update_metadata_monologue(from_ml, &flags);
 		detect_setup_recording(call, &flags);
 
@@ -681,6 +689,25 @@ static const char *call_offer_answer_ng(ng_command_ctx_t *ctx, const char *addr)
 		/* place return output SDP */
 		ctx->ngbuf->sdp_out = sdp_out.s;
 		ctx->parser_ctx.parser->dict_add_str(output, "sdp", &sdp_out);
+
+		/* report the SSRCs picked for media sent towards the recipient of this SDP,
+		 * one entry per m= section */
+		if (flags.fixed_egress_ssrc) {
+			parser_arg ssrcs = parser->dict_add_list(output, "egress SSRC");
+			for (unsigned int i = 0; i < to_ml->medias->len; i++) {
+				struct call_media *media = to_ml->medias->pdata[i];
+				if (!media || !media->fixed_egress_ssrc)
+					continue;
+				parser_arg ent = parser->list_add_dict(ssrcs);
+				parser->dict_add_int(ent, "index", media->index);
+				parser->dict_add_str(ent, "type", &media->type);
+				parser->dict_add_int(ent, "SSRC", media->fixed_egress_ssrc);
+			}
+		}
+		if (flags.supports_rollback) {
+			parser_arg supported = parser->dict_add_list(output, "supported");
+			parser->list_add_string(supported, "rollback");
+		}
 
 		meta_write_sdp_after(recording, &sdp_out, from_ml, flags.opmode);
 
@@ -734,6 +761,59 @@ const char *call_answer_ng(ng_command_ctx_t *ctx) {
 	return call_offer_answer_ng(ctx, NULL);
 }
 
+static bool monologue_has_tag(const struct call_monologue *ml, const str *tag) {
+	if (!str_cmp_str(&ml->tag, tag))
+		return true;
+	for (auto_iter(l, ml->tag_aliases.head); l; l = l->next) {
+		if (!str_cmp_str(l->data, tag))
+			return true;
+	}
+	return false;
+}
+
+const char *call_rollback_ng(ng_command_ctx_t *ctx) {
+	const ng_parser_t *parser = ctx->parser_ctx.parser;
+	str call_id = parser->dict_get_str(ctx->req, "call-id");
+	str from_tag = parser->dict_get_str(ctx->req, "from-tag");
+	str to_tag = parser->dict_get_str(ctx->req, "to-tag");
+	str via_branch = parser->dict_get_str(ctx->req, "via-branch");
+
+	if (!call_id.len)
+		return "No call-id in message";
+	if (!from_tag.len)
+		return "No from-tag in message";
+	if (!to_tag.len)
+		return "No to-tag in message";
+
+	call_t *call = call_get(&call_id);
+	if (!call)
+		return "Unknown call-id";
+
+	struct call_monologue *from_ml = call_get_monologue(call, &from_tag);
+	struct call_monologue *to_ml = via_branch.len
+		? t_hash_table_lookup(call->viabranches, &via_branch)
+		: call_get_monologue(call, &to_tag);
+	// call_get_monologue() is keyed on the tag, so from_ml carries it by
+	// construction. to_ml may have come from the viabranch table instead.
+	if (!from_ml || !to_ml || from_ml == to_ml
+			|| !monologue_has_tag(to_ml, &to_tag)
+			|| !g_hash_table_contains(from_ml->associated_tags, to_ml))
+	{
+		rwlock_unlock_w(&call->master_lock);
+		obj_put(call);
+		return "Unknown dialogue";
+	}
+	if (rtpe_config.active_switchover && IS_FOREIGN_CALL(call))
+		call_make_own_foreign(call, false);
+
+	int rolled_back = call_checkpoint_rollback(call, from_ml, to_ml);
+	parser->dict_add_int(ctx->resp, "rolled-back", rolled_back);
+	rwlock_unlock_w(&call->master_lock);
+	redis_update_onekey(call, rtpe_redis_write);
+	obj_put(call);
+	return NULL;
+}
+
 const char *call_delete_ng(ng_command_ctx_t *ctx) {
 	g_auto(sdp_ng_flags) rtpp_flags;
 	parser_arg output = ctx->resp;
@@ -751,10 +831,11 @@ const char *call_delete_ng(ng_command_ctx_t *ctx) {
 	if (rtpp_flags.discard_recording)
 		recording_discard(c);
 
-	if (call_delete_branch(c, &rtpp_flags.via_branch,
+	if (call_delete_branch(c, &rtpp_flags.call_id, &rtpp_flags.via_branch,
 				&rtpp_flags.from_tag,
 				(rtpp_flags.to_tag_flag ? &rtpp_flags.to_tag : NULL),
-				ctx, rtpp_flags.delete_delay))
+				ctx, rtpp_flags.delete_delay,
+				!rtpp_flags.fast))
 	{
 		goto err;
 	}
@@ -843,7 +924,6 @@ static void ng_stats_stream(ng_command_ctx_t *ctx, parser_arg list, const struct
 	BF_PS("DTLS fingerprint verified", FINGERPRINT_VERIFIED);
 	BF_PS("strict source address", STRICT_SOURCE);
 	BF_PS("media handover", MEDIA_HANDOVER);
-	BF_PS("ICE", ICE);
 
 stats:
 	if (totals->last_packet_us < packet_stream_last_packet(ps))
@@ -863,7 +943,6 @@ static void ng_stats_media(ng_command_ctx_t *ctx, parser_arg list, const struct 
 		struct call_stats *totals, parser_arg ssrc)
 {
 	parser_arg dict, streams = {0}, flags;
-	struct packet_stream *ps;
 	const rtp_payload_type *rtp_pt = NULL;
 
 	if (!ctx)
@@ -881,6 +960,11 @@ static void ng_stats_media(ng_command_ctx_t *ctx, parser_arg list, const struct 
 		parser->dict_add_string(dict, "protocol", m->protocol->name);
 	if (rtp_pt)
 		parser->dict_add_str_dup(dict, "codec", &rtp_pt->encoding_with_params);
+
+	/* available right away, unlike the `egress SSRCs` list below, which only
+	 * fills in once a packet has been forwarded */
+	if (m->fixed_egress_ssrc)
+		parser->dict_add_int(dict, "fixed egress SSRC", m->fixed_egress_ssrc);
 
 	streams = parser->dict_add_list(dict, "streams");
 
@@ -913,17 +997,16 @@ static void ng_stats_media(ng_command_ctx_t *ctx, parser_arg list, const struct 
 	BF_M("audio player", AUDIO_PLAYER);
 	BF_M("legacy OSRTP", LEGACY_OSRTP);
 	BF_M("reverse legacy OSRTP", LEGACY_OSRTP_REV);
-	BF_M("transcoding", TRANSCODING);
+	if (call_media_is_transcoding(m))
+		parser->list_add_string(flags, "transcoding");
 	BF_M("block egress", BLOCK_EGRESS);
 
-	ng_stats_ssrc(parser, ssrc, parser->dict_add_list(dict, "ingress SSRCs"), &m->ssrc_hash_in);
-	ng_stats_ssrc(parser, NULL, parser->dict_add_list(dict,  "egress SSRCs"), &m->ssrc_hash_out);
+	ng_stats_ssrc(parser, ssrc, parser->dict_add_list(dict, "ingress SSRCs"), &m->ssrc_hash_in, m);
+	ng_stats_ssrc(parser, NULL, parser->dict_add_list(dict,  "egress SSRCs"), &m->ssrc_hash_out, NULL);
 
 stats:
-	for (auto_iter(l, m->streams.head); l; l = l->next) {
-		ps = l->data;
+	IQUEUE_FOREACH(&m->streams, ps)
 		ng_stats_stream(ctx, streams, ps, totals);
-	}
 }
 
 static void ng_stats_monologue(ng_command_ctx_t *ctx, parser_arg dict, const struct call_monologue *ml,
@@ -1049,18 +1132,37 @@ static void ng_stats_ssrc_mos_entry_dict_avg(const ng_parser_t *parser, parser_a
 	parser->dict_add_int(subent, "samples", div);
 }
 
-static void ng_stats_ssrc_1(const ng_parser_t *parser, parser_arg ent, struct ssrc_entry_call *se) {
+// locally measured jitter in ms, or -1 if the clock rate is unknown
+static int64_t ng_stats_ssrc_jitter(struct ssrc_entry_call *se, const struct call_media *rx_media) {
+	if (!se->tracker.most_len || se->tracker.most[0] == 255)
+		return -1;
+	const rtp_payload_type *rpt = get_rtp_payload_type(se->tracker.most[0], &rx_media->codecs);
+	if (!rpt || !rpt->clock_rate)
+		return -1;
+	return (int64_t) (ssrc_jitter(se) >> 4) * 1000 / rpt->clock_rate;
+}
+
+// `rx_media` is set for received (ingress) SSRCs, for which loss and jitter are measured
+// locally from the RTP stream itself and so are available without any RTCP
+static void ng_stats_ssrc_1(const ng_parser_t *parser, parser_arg ent, struct ssrc_entry_call *se,
+		const struct call_media *rx_media)
+{
 	parser->dict_add_int(ent, "bytes", atomic64_get_na(&se->stats->bytes));
 	parser->dict_add_int(ent, "packets", atomic64_get_na(&se->stats->packets));
 	parser->dict_add_int(ent, "last RTP timestamp", atomic_get_na(&se->stats->timestamp));
 	parser->dict_add_int(ent, "last RTP seq", atomic_get_na(&se->stats->ext_seq));
 
+	if (rx_media) {
+		parser->dict_add_int(ent, "cumulative loss", ssrc_packets_lost(se));
+		int64_t jitter = ng_stats_ssrc_jitter(se, rx_media);
+		if (jitter >= 0)
+			parser->dict_add_int(ent, "jitter", jitter);
+	}
+
 	if (!se->stats_blocks.length || !se->lowest_mos || !se->highest_mos)
 		return;
 
-	parser->dict_add_int(ent, "cumulative loss", se->packets_lost);
-
-	int mos_samples = se->stats_blocks.length - se->no_mos_count;
+	int mos_samples = se->mos_samples;
 	if (mos_samples < 1) mos_samples = 1;
 	ng_stats_ssrc_mos_entry_dict_avg(parser, ent, "average MOS", &se->average_mos, mos_samples);
 	ng_stats_ssrc_mos_entry_dict(parser, ent, "lowest MOS", se->lowest_mos);
@@ -1068,7 +1170,7 @@ static void ng_stats_ssrc_1(const ng_parser_t *parser, parser_arg ent, struct ss
 
 	parser_arg progdict = parser->dict_add_dict(ent, "MOS progression");
 	// aim for about 10 entries to the list
-	GList *listent = se->stats_blocks.head;
+	__auto_type listent = se->stats_blocks.head;
 	struct ssrc_stats_block *sb = listent->data;
 	int64_t interval
 		= ((struct ssrc_stats_block *) se->stats_blocks.tail->data)->reported
@@ -1089,8 +1191,11 @@ static void ng_stats_ssrc_1(const ng_parser_t *parser, parser_arg ent, struct ss
 }
 
 static void ng_stats_ssrc(const ng_parser_t *parser, parser_arg dict, parser_arg list,
-		const struct ssrc_hash *ht)
+		const struct ssrc_hash *ht, const struct call_media *rx_media)
 {
+	if (rtpe_config.ssrc_reporting == SRP_NONE)
+		return;
+
 	for (GList *l = ht->nq.head; l; l = l->next) {
 		struct ssrc_entry_call *se = l->data;
 		char tmp[12];
@@ -1100,11 +1205,12 @@ static void ng_stats_ssrc(const ng_parser_t *parser, parser_arg dict, parser_arg
 
 		parser->dict_add_int(ent, "SSRC", se->h.ssrc);
 
-		ng_stats_ssrc_1(parser, ent, se);
+		if ((rtpe_config.ssrc_reporting & 0x2) == 0)
+			ng_stats_ssrc_1(parser, ent, se, rx_media);
 
 		if (dict.gen && !parser->dict_contains(dict, tmp)) {
 			ent = parser->dict_add_dict_dup(dict, tmp);
-			ng_stats_ssrc_1(parser, ent, se);
+			ng_stats_ssrc_1(parser, ent, se, rx_media);
 		}
 	}
 }
@@ -1115,7 +1221,6 @@ void ng_call_stats(ng_command_ctx_t *ctx, call_t *call, const str *fromtag, cons
 {
 	parser_arg tags = {0}, dict;
 	const str *match_tag;
-	struct call_monologue *ml;
 	struct call_stats t_b;
 	parser_arg ssrc = {0};
 	const ng_parser_t *parser = NULL;
@@ -1139,20 +1244,20 @@ void ng_call_stats(ng_command_ctx_t *ctx, call_t *call, const str *fromtag, cons
 	if (call->metadata.s)
 		parser->dict_add_str(ctx->resp, "metadata", &call->metadata);
 
-	ssrc = parser->dict_add_dict(ctx->resp, "SSRC");
+	if ((rtpe_config.ssrc_reporting & 0x1) == 0)
+		ssrc = parser->dict_add_dict(ctx->resp, "SSRC");
+
 	tags = parser->dict_add_dict(ctx->resp, "tags");
 
 stats:
 	match_tag = (totag && totag->s && totag->len) ? totag : fromtag;
 
 	if (!match_tag || !match_tag->len) {
-		for (__auto_type l = call->monologues.head; l; l = l->next) {
-			ml = l->data;
+		IQUEUE_FOREACH(&call->monologues, ml)
 			ng_stats_monologue(ctx, tags, ml, totals, ssrc);
-		}
 	}
 	else {
-		ml = call_get_monologue(call, match_tag);
+		__auto_type ml = call_get_monologue(call, match_tag);
 		if (ml) {
 			ng_stats_monologue(ctx, tags, ml, totals, ssrc);
 			g_auto(GQueue) mls = G_QUEUE_INIT; /* to avoid duplications */
@@ -1336,19 +1441,19 @@ static const char *media_match(call_t *call, struct call_monologue **monologue,
 		if (!sockaddr_parse_any_str(&addr, &flags->address))
 			return "Failed to parse network address";
 		// walk our structures to find a matching stream
-		for (__auto_type l = call->monologues.head; l; l = l->next) {
-			*monologue = l->data;
-			for (unsigned int k = 0; k < (*monologue)->medias->len; k++) {
-				struct call_media *media = (*monologue)->medias->pdata[k];
+		IQUEUE_FOREACH(&call->monologues, ml) {
+			*monologue = ml;
+			for (unsigned int k = 0; k < ml->medias->len; k++) {
+				struct call_media *media = ml->medias->pdata[k];
 				if (!media)
 					continue;
 				if (!media->streams.head)
 					continue;
-				struct packet_stream *ps = media->streams.head->data;
+				struct packet_stream *ps = media->streams.head;
 				if (!sockaddr_eq(&addr, &ps->advertised_endpoint.address))
 					continue;
 				ilog(LOG_DEBUG, "Matched address %s%s%s to tag '" STR_FORMAT_M "'",
-						FMT_M(sockaddr_print_buf(&addr)), STR_FMT_M(&(*monologue)->tag));
+						FMT_M(sockaddr_print_buf(&addr)), STR_FMT_M(&ml->tag));
 				goto found;
 			}
 		}
@@ -1393,7 +1498,8 @@ static const char *media_block_match(call_t **call, struct call_monologue **mono
 
 	// for generic ops, handle set-label here if given
 	if (IS_OP_OTHER(flags->opmode) && flags->set_label.len && *monologue) {
-		(*monologue)->label = call_str_cpy(&flags->set_label);
+		t_hash_table_remove((*call)->labels, &(*monologue)->label);
+		memory_arena_str_cpy_free(&(*monologue)->label, &flags->set_label);
 		t_hash_table_replace((*call)->labels, &(*monologue)->label, *monologue);
 	}
 
@@ -1421,8 +1527,7 @@ static const char *medias_match(call_q *calls, medias_q *medias,
 	call_t *call = calls->head->data;
 
 	if (flags->all == ALL_ALL) {
-		for (__auto_type l = call->medias.head; l; l = l->next) {
-			struct call_media *media = l->data;
+		IQUEUE_FOREACH(&call->medias, media) {
 			if (!media || (media->monologue->tagtype != FROM_TAG &&
 				media->monologue->tagtype != TO_TAG))
 			{
@@ -1524,10 +1629,8 @@ const char *call_stop_forwarding_ng(ng_command_ctx_t *ctx) {
 		ilog(LOG_INFO, "Stop forwarding (entire call)");
 		CALL_CLEAR(call, REC_FORWARDING);
 		if (flags.all == ALL_ALL) {
-			for (__auto_type l = call->monologues.head; l; l = l->next) {
-				monologue = l->data;
-				ML_CLEAR(monologue, REC_FORWARDING);
-			}
+			IQUEUE_FOREACH(&call->monologues, ml)
+				ML_CLEAR(ml, REC_FORWARDING);
 		}
 	}
 
@@ -1607,10 +1710,8 @@ static void call_set_dtmf_block(call_t *call, struct call_monologue *monologue, 
 		if (monologue)
 			call_monologue_set_block_mode(monologue, flags);
 		else {
-			for (__auto_type l = call->monologues.head; l; l = l->next) {
-				struct call_monologue *ml = l->data;
+			IQUEUE_FOREACH(&call->monologues, ml)
 				call_monologue_set_block_mode(ml, flags);
-			}
 		}
 	}
 
@@ -1663,25 +1764,24 @@ const char *call_unblock_dtmf_ng(ng_command_ctx_t *ctx) {
 		enum block_dtmf_mode prev_mode = call->block_dtmf;
 		call->block_dtmf = BLOCK_DTMF_OFF;
 		if (flags.all == ALL_ALL || is_dtmf_replace_mode(prev_mode) || flags.delay_buffer >= 0) {
-			for (__auto_type l = call->monologues.head; l; l = l->next) {
-				monologue = l->data;
+			IQUEUE_FOREACH(&call->monologues, ml) {
 				enum block_dtmf_mode prev_ml_mode = BLOCK_DTMF_OFF;
 				if (flags.all == ALL_ALL) {
-					prev_ml_mode = monologue->block_dtmf;
-					monologue->block_dtmf = BLOCK_DTMF_OFF;
+					prev_ml_mode = ml->block_dtmf;
+					ml->block_dtmf = BLOCK_DTMF_OFF;
 				}
 				if (flags.delay_buffer >= 0) {
-					for (unsigned int i = 0; i < monologue->medias->len; i++) {
-						struct call_media *media = monologue->medias->pdata[i];
+					for (unsigned int i = 0; i < ml->medias->len; i++) {
+						struct call_media *media = ml->medias->pdata[i];
 						if (!media)
 							continue;
 						media->buffer_delay = flags.delay_buffer;
 					}
 				}
-				bf_set_clear(&monologue->ml_flags, ML_FLAG_DETECT_DTMF, flags.detect_dtmf);
+				bf_set_clear(&ml->ml_flags, ML_FLAG_DETECT_DTMF, flags.detect_dtmf);
 				if (is_dtmf_replace_mode(prev_ml_mode) || is_dtmf_replace_mode(prev_mode)
 						|| flags.delay_buffer >= 0)
-					codec_update_all_handlers(monologue);
+					codec_update_all_handlers(ml);
 			}
 		}
 	}
@@ -1832,10 +1932,8 @@ static const char *call_block_silence_media(ng_command_ctx_t *ctx, bool on_off, 
 		if (!on_off) {
 			ilog(LOG_INFO, "%s media (entire call and participants)", ucase_verb);
 			if (flags.all == ALL_ALL) {
-				for (__auto_type l = call->monologues.head; l; l = l->next) {
-					monologue = l->data;
-					bf_set_clear(&monologue->ml_flags, ml_flag, on_off);
-				}
+				IQUEUE_FOREACH(&call->monologues, ml)
+					bf_set_clear(&ml->ml_flags, ml_flag, on_off);
 			}
 		} else {
 			ilog(LOG_INFO, "%s media (entire call)", ucase_verb);
@@ -1879,7 +1977,8 @@ static const char *play_media_select_party(call_t **call, monologues_q *monologu
 	if (err)
 		return err;
 	if (flags->all == ALL_ALL)
-		t_queue_append(monologues, &(*call)->monologues);
+		IQUEUE_FOREACH(&(*call)->monologues, ml)
+			t_queue_push_tail(monologues, ml);
 	else if (!monologue)
 		return "No participant party specified";
 	else
@@ -1919,7 +2018,9 @@ const char *call_play_media_ng(ng_command_ctx_t *ctx) {
 				.repeat = flags.repeat_times,
 				.duration_spent = flags.repeat_duration,
 				.start_pos = flags.start_pos,
-				.block_egress = !!flags.block_egress,
+				/* other parties media must stay blocked until it takes over */
+				.block_egress = flags.block_egress || flags.stop_on_ingress,
+				.stop_on_ingress = !!flags.stop_on_ingress,
 				.codec_set = flags.codec_set,
 				.file = flags.file,
 				.blob = flags.blob,
@@ -1928,12 +2029,13 @@ const char *call_play_media_ng(ng_command_ctx_t *ctx) {
 
 		ilog(LOG_DEBUG, "Requesting play media");
 
-		err = call_play_media_for_ml(monologue, opts, &flags);
+		err = call_play_media_for_ml(monologue, MP_DEFAULT, &opts, &flags);
 		if (err)
 			return err;
 
-		if (l == monologues.head && monologue->player->coder.duration)
-			parser->dict_add_int(ctx->resp, "duration", monologue->player->coder.duration);
+		if (l == monologues.head && monologue->audio
+				&& monologue->audio->players[MP_DEFAULT]->coder.duration)
+			parser->dict_add_int(ctx->resp, "duration", monologue->audio->players[MP_DEFAULT]->coder.duration);
 
 	}
 
@@ -1959,14 +2061,18 @@ const char *call_stop_media_ng(ng_command_ctx_t *ctx) {
 
 	for (__auto_type l = monologues.head; l; l = l->next) {
 		struct call_monologue *monologue = l->data;
+		struct call_media *audio = monologue->audio;
 
-		if (!monologue->player)
+		if (!audio)
 			return "Not currently playing media";
 
-		if (monologue->player->opts.moh)
+		if (!audio->players[MP_DEFAULT])
+			return "Not currently playing media";
+
+		if (audio->players[MP_DEFAULT]->opts.moh)
 			return "Currently MoH ongoing, ignore stop media.";
 
-		last_frame_pos = call_stop_media_for_ml(monologue);
+		last_frame_pos = call_stop_media_for_ml(monologue, MP_DEFAULT);
 	}
 	parser->dict_add_int(ctx->resp, "last-frame-pos", last_frame_pos);
 
@@ -2086,7 +2192,6 @@ const char *call_publish_ng(ng_command_ctx_t *ctx, const char *addr) {
 	str sdp_in = STR_NULL;
 	g_auto(str) sdp_out = STR_NULL;
 	g_autoptr(call_t) call = NULL;
-	int ret;
 	const ng_parser_t *parser = ctx->parser_ctx.parser;
 	struct recording *recording = NULL;
 	char rand_call_id[65];
@@ -2117,10 +2222,10 @@ const char *call_publish_ng(ng_command_ctx_t *ctx, const char *addr) {
 		return NULL;
 
 	updated_created_from(call, addr);
-	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.from_tag);
+	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.call_id, &flags.from_tag);
 
-	ret = monologue_publish(ml, &streams, &flags);
-	if (ret)
+	bool ok = monologue_publish(ml, &streams, &flags);
+	if (!ok)
 		ilog(LOG_ERR, "Publish error"); // XXX close call? handle errors?
 
 	update_metadata_monologue(ml, &flags);
@@ -2129,7 +2234,7 @@ const char *call_publish_ng(ng_command_ctx_t *ctx, const char *addr) {
 	recording = call->recording;
 
 	meta_write_sdp_before(recording, &sdp_in, ml, flags.opmode);
-	bool ok = sdp_create(&sdp_out, ml, &flags);
+	ok = sdp_create(&sdp_out, ml, &flags);
 	if (!ok)
 		return "Failed to create SDP";
 
@@ -2187,14 +2292,14 @@ const char *call_subscribe_request_ng(ng_command_ctx_t *ctx) {
 
 	g_autoptr(call_t) call = t_queue_pop_head(&calls);
 
-	struct call_monologue *dest_ml = call_get_or_create_monologue(call, &flags.to_tag);
+	struct call_monologue *dest_ml = call_get_or_create_monologue(call, &flags.call_id, &flags.to_tag);
 
-	int ret = monologue_subscribe_request(&mq, dest_ml, &flags);
-	if (ret)
+	bool ok = monologue_subscribe_request(&mq, dest_ml, &flags);
+	if (!ok)
 		return "Failed to request subscription";
 
 	/* create new SDP */
-	bool ok = sdp_create(&sdp_out, dest_ml, &flags);
+	ok = sdp_create(&sdp_out, dest_ml, &flags);
 	if (!ok)
 		return "Failed to create SDP";
 
@@ -2288,7 +2393,9 @@ const char *call_subscribe_answer_ng(ng_command_ctx_t *ctx) {
 	if (!flags.sdp.len)
 		return "No SDP body in message";
 
-	if (!sdp_parse(&flags.sdp, &parsed, &flags))
+	// Stream parameters retain slices of this SDP after the NG request is released.
+	str sdp_in = call_str_cpy(&flags.sdp);
+	if (!sdp_parse(&sdp_in, &parsed, &flags))
 		return "Failed to parse SDP";
 
 	if (!sdp_streams(&parsed, &streams, &flags))
@@ -2305,8 +2412,8 @@ const char *call_subscribe_answer_ng(ng_command_ctx_t *ctx) {
 	if (!dest_ml)
 		return "To-tag not found";
 
-	int ret = monologue_subscribe_answer(dest_ml, &flags, &streams);
-	if (ret)
+	bool ok = monologue_subscribe_answer(dest_ml, &flags, &streams);
+	if (!ok)
 		return "Failed to process subscription answer";
 
 	call_unlock_release_update(&call);
@@ -2343,8 +2450,8 @@ const char *call_unsubscribe_ng(ng_command_ctx_t *ctx) {
 			return "From-tag not found";
 	}
 
-	int ret = monologue_unsubscribe(dest_ml, src_ml, &flags);
-	if (ret)
+	bool ok = monologue_unsubscribe(dest_ml, src_ml, &flags);
+	if (!ok)
 		return "Failed to unsubscribe";
 
 	call_unlock_release_update(&call);
@@ -2352,61 +2459,83 @@ const char *call_unsubscribe_ng(ng_command_ctx_t *ctx) {
 	return NULL;
 }
 
-static const char *call_inject_ng(ng_command_ctx_t *ctx, bool start) {
-	g_auto(sdp_ng_flags) flags;
 
-	call_ng_process_flags_RETURN(&flags, ctx);
+static const char *call_inject_common(ng_command_ctx_t *ctx, sdp_ng_flags *flags, call_t **call,
+		struct call_monologue **src_ml, struct call_monologue **dst_ml) {
+	call_ng_process_flags_RETURN(flags, ctx);
 
-	if (!flags.call_id.s)
+	if (!flags->call_id.s)
 		return "No call-id in message";
-	if (!flags.to_tag.s)
+	if (!flags->to_tag.s)
 		return "No to-tag in message";
 
-	if (!flags.source_tag.len)
+	if (!flags->source_tag.len)
 		return "No source-tag in message";
 
-	if (!flags.source_call_id.len)
-		flags.source_call_id = flags.call_id;
+	if (!flags->source_call_id.len)
+		flags->source_call_id = flags->call_id;
 
 	g_auto(str_q) call_ids = TYPED_GQUEUE_INIT;
-	t_queue_push_tail(&call_ids, &flags.call_id);
-	t_queue_push_tail(&call_ids, &flags.source_call_id);
+	t_queue_push_tail(&call_ids, &flags->call_id);
+	t_queue_push_tail(&call_ids, &flags->source_call_id);
 
 	g_auto(call_q) calls = calls_get(&call_ids);
 	if (!calls.length)
 		return "Unknown call-ID(s)";
 
-	g_autoptr(call_t) call = calls_merge(&calls);
-	if (!call)
+	*call = calls_merge(&calls);
+	if (!*call)
 		return "Failed to merge two calls into one";
 
-	struct call_monologue *dst_ml = call_get_monologue(call, &flags.to_tag);
-	if (!dst_ml)
+	*dst_ml = call_get_monologue(*call, &flags->to_tag);
+	if (!*dst_ml)
 		return "To-tag not found";
 
-	struct call_monologue *src_ml = call_get_monologue(call, &flags.source_tag);
-	if (!src_ml)
+	*src_ml = call_get_monologue(*call, &flags->source_tag);
+	if (!*src_ml)
 		return "Source-tag not found";
 
-	if (src_ml == dst_ml)
+	if (*src_ml == *dst_ml)
 		return "Trying to inject to self";
 
-	int ret = start
-		? monologue_inject_start(src_ml, dst_ml, &flags)
-		: monologue_inject_stop(src_ml, dst_ml, &flags);
+	flags->directional = true;
+	flags->bidirectional = false;
+
+	return NULL;
+}
+
+const char *call_inject_start_ng(ng_command_ctx_t *ctx) {
+	g_auto(sdp_ng_flags) flags;
+	g_autoptr(call_t) call = NULL;
+	struct call_monologue *src_ml = NULL, *dst_ml = NULL;
+
+	const char *ret = call_inject_common(ctx, &flags, &call, &src_ml, &dst_ml);
+
 	if (ret)
-		return start ? "Failed to start inject" : "Failed to stop inject";
+		return ret;
+
+	if (!monologue_connect(src_ml, dst_ml, &flags, &(struct sink_attrs) { .inject = true }))
+		return "Failed to start inject";
 
 	call_unlock_release_update(&call);
 	return NULL;
 }
 
-const char *call_inject_start_ng(ng_command_ctx_t *ctx) {
-	return call_inject_ng(ctx, true);
-}
-
 const char *call_inject_stop_ng(ng_command_ctx_t *ctx) {
-	return call_inject_ng(ctx, false);
+	g_auto(sdp_ng_flags) flags;
+	g_autoptr(call_t) call = NULL;
+	struct call_monologue *src_ml = NULL, *dst_ml = NULL;
+
+	const char *ret = call_inject_common(ctx, &flags, &call, &src_ml, &dst_ml);
+
+	if (ret)
+		return ret;
+
+	if (!monologue_unsubscribe(dst_ml, src_ml, &flags))
+		return "Failed to stop inject";
+
+	call_unlock_release_update(&call);
+	return NULL;
 }
 
 
@@ -2426,11 +2555,11 @@ const char *call_connect_ng(ng_command_ctx_t *ctx) {
 	if (!call)
 		return "Failed to merge two calls into one (tag collision)";
 
-	struct call_monologue *dest_ml = call_get_or_create_monologue(call, &flags.to_tag);
+	struct call_monologue *dest_ml = call_get_or_create_monologue(call, &flags.call_id, &flags.to_tag);
 	if (!dest_ml)
 		return "To-tag not found";
 
-	dialogue_connect(&medias, dest_ml, &flags);
+	dialogue_connect(&medias, dest_ml, &flags, &(struct sink_attrs) { });
 
 	call_unlock_release_update(&call);
 
@@ -2492,7 +2621,7 @@ const char *call_transform_ng(ng_command_ctx_t *ctx) {
 		flags.from_tag = STR_LEN(rand_hex_str(rand_from_tag, 32), 64);
 
 	call = call_get_or_create(&flags.call_id, false);
-	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.from_tag);
+	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.call_id, &flags.from_tag);
 
 	g_auto(medias_q) mq = TYPED_GQUEUE_INIT;
 	if (!monologue_transform(ml, &flags, &mq))
@@ -2510,7 +2639,7 @@ const char *call_transform_ng(ng_command_ctx_t *ctx) {
 		parser->dict_add_str_dup(dict, "id", &m->media_id);
 		if (!m->streams.head)
 			continue;
-		__auto_type ps = m->streams.head->data;
+		__auto_type ps = m->streams.head;
 		if (!ps->selected_sfd)
 			continue;
 		__auto_type sfd = ps->selected_sfd;
@@ -2542,7 +2671,7 @@ const char *call_create_ng(ng_command_ctx_t *ctx) {
 		flags.from_tag = STR_LEN(rand_hex_str(rand_from_tag, 32), 64);
 
 	call = call_get_or_create(&flags.call_id, false);
-	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.from_tag);
+	struct call_monologue *ml = call_get_or_create_monologue(call, &flags.call_id, &flags.from_tag);
 	if (!monologue_call_create(ml, &flags))
 		return "failed to set up call/monologue";
 
@@ -2578,7 +2707,9 @@ const char *call_create_answer_ng(ng_command_ctx_t *ctx) {
 	if (!call)
 		return "unknown call-ID";
 
-	if (!sdp_parse(&flags.sdp, &parsed, &flags))
+	// Stream parameters retain slices of this SDP after the NG request is released.
+	str sdp_in = call_str_cpy(&flags.sdp);
+	if (!sdp_parse(&sdp_in, &parsed, &flags))
 		return "Failed to parse SDP";
 
 	if (!sdp_streams(&parsed, &streams, &flags))
@@ -2654,8 +2785,8 @@ const char *call_mesh_ng(ng_command_ctx_t *ctx) {
 			if (!to_ml)
 				return "Given to-tag not found";
 
-			subscriber_connect(&medias, to_ml, &flags, true, &upd_src_medias,
-			&upd_dst_medias, &unconf_medias);
+			subscriber_connect(&medias, to_ml, true, flags.bidirectional, &upd_src_medias,
+				&upd_dst_medias, &unconf_medias, &(struct sink_attrs) { });
 		}
 	}
 

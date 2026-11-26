@@ -5,8 +5,7 @@
 #include "common_stats.h"
 
 
-#define RTPE_NUM_PAYLOAD_TYPES 32
-#define RTPE_MAX_FORWARD_DESTINATIONS 32
+#define RTPE_NUM_PAYLOAD_TYPES 48
 #define RTPE_NUM_SSRC_TRACKING 4
 #define RTPE_NUM_EXTMAP_FILTER 32
 #define RTPE_NUM_OUTPUT_MEDIA 8
@@ -22,6 +21,8 @@ struct xt_rtpengine_info {
 enum rtpengine_nft_attributes {
 	RTPEA_RTPENGINE_UNSPEC,
 	RTPEA_RTPENGINE_TABLE,
+	RTPEA_RTPENGINE_CREAT,
+	RTPEA_RTPENGINE_EXCL,
 	__RTPEA_RTPENGINE_MAX
 };
 #define RTPEA_RTPENGINE_MAX		(__RTPEA_RTPENGINE_MAX - 1)
@@ -116,7 +117,7 @@ struct rtpengine_target_info {
 	struct rtpengine_srtp		decrypt;
 	uint32_t			ssrc[RTPE_NUM_SSRC_TRACKING]; // Expose the SSRC to userspace when we resync.
 	struct ssrc_stats		*ssrc_stats[RTPE_NUM_SSRC_TRACKING]; // pinned memory
-	unsigned int			ssrc_media_idx[RTPE_NUM_PAYLOAD_TYPES]; // same idx as ssrc
+	unsigned int			ssrc_media_idx[RTPE_NUM_SSRC_TRACKING]; // same idx as ssrc
 
 	struct rtp_stats		*pt_stats[RTPE_NUM_PAYLOAD_TYPES]; // must be sorted by PT, pinned memory
 	unsigned int			pt_media_idx[RTPE_NUM_PAYLOAD_TYPES]; // same idx as pt_stats
@@ -147,6 +148,7 @@ struct rtpengine_target_info {
 					pt_filter:1,
 					non_forwarding:1, // empty src/dst addr
 					blackhole:1,
+					loop_protect:1,
 					rtp_stats:1; // requires SSRC and clock_rates to be set
 };
 

@@ -115,14 +115,19 @@ static uint64_t jr_str_int(JsonReader *r) {
 }
 
 
-static struct call_monologue *janus_get_monologue(uint64_t handle_id, call_t *call,
-		struct call_monologue *(*fn)(call_t *, const str *))
+static struct call_monologue *janus_call_get_monologue(call_t *c, const str *callid, const str *tag) {
+	return call_get_monologue(c, tag);
+}
+
+
+static struct call_monologue *janus_get_monologue(uint64_t handle_id, call_t *call, const str *callid,
+		struct call_monologue *(*fn)(call_t *, const str *, const str *))
 {
 	g_autoptr(char) handle_buf = NULL;
 	handle_buf = g_strdup_printf("%" PRIu64, handle_id);
 	str handle_str = STR(handle_buf);
 
-	return fn(call, &handle_str);
+	return fn(call, callid, &handle_str);
 }
 
 
@@ -232,7 +237,7 @@ static const char *janus_videoroom_create(struct janus_session *session, struct 
 			continue;
 		}
 		if (!call->created_from.len)
-			call->created_from = STR_CONST("janus");
+			call->created_from = memory_arena_str_cpy_c_lw("janus");
 		t_hash_table_insert(janus_rooms, &room->id, room);
 		rwlock_unlock_w(&call->master_lock);
 		obj_put(call);
@@ -404,7 +409,8 @@ static void janus_publishers_list(JsonBuilder *builder, call_t *call, struct jan
 			continue;
 
 		// get monologue
-		struct call_monologue *ml = janus_get_monologue(*handle_id_ptr, call, call_get_monologue);
+		struct call_monologue *ml = janus_get_monologue(*handle_id_ptr, call, NULL,
+				janus_call_get_monologue);
 		if (!ml)
 			continue;
 
@@ -437,7 +443,7 @@ static const char *janus_videoroom_join_sub(struct janus_handle *handle, struct 
 	t_hash_table_insert(room->subscribers, uint64_dup(handle->id), uint64_dup(feed_id));
 
 	// add the subscription
-	struct call_monologue *source_ml = janus_get_monologue(*feed_handle, call, call_get_monologue);
+	struct call_monologue *source_ml = janus_get_monologue(*feed_handle, call, NULL, janus_call_get_monologue);
 	if (!source_ml)
 		return "Feed not found";
 
@@ -616,7 +622,7 @@ static const char *janus_videoroom_join(struct websocket_message *wm, struct jan
 		if (!medias.length)
 			return "No feeds to subscribe to given";
 
-		struct call_monologue *dest_ml = janus_get_monologue(handle->id, call,
+		struct call_monologue *dest_ml = janus_get_monologue(handle->id, call, &room->call_id,
 				call_get_or_create_monologue);
 
 		g_auto(sdp_ng_flags) flags;
@@ -634,12 +640,12 @@ static const char *janus_videoroom_join(struct websocket_message *wm, struct jan
 			flags.rtcp_mux_demux = 1;
 		}
 
-		int ret = monologue_subscribe_request(&medias, dest_ml, &flags);
-		if (ret)
+		bool ok = monologue_subscribe_request(&medias, dest_ml, &flags);
+		if (!ok)
 			return "Subscribe error";
 
 		/* create SDP */
-		bool ok = sdp_create(jsep_sdp_out, dest_ml, &flags);
+		ok = sdp_create(jsep_sdp_out, dest_ml, &flags);
 
 		if (!dest_ml->janus_session)
 			dest_ml->janus_session = obj_get(session);
@@ -856,20 +862,20 @@ static const char *janus_videoroom_configure(struct websocket_message *wm, struc
 		if (!sdp_streams(&parsed, &streams, &flags))
 			return "Incomplete SDP specification";
 
-		ml = janus_get_monologue(handle->id, call, call_get_or_create_monologue);
+		ml = janus_get_monologue(handle->id, call, &room->call_id, call_get_or_create_monologue);
 
 		// accept unsupported codecs if necessary
 		flags.accept_any = 1;
 		flags.replace_origin_full = 1;
 
-		int ret = monologue_publish(ml, &streams, &flags);
-		if (ret)
+		bool ok = monologue_publish(ml, &streams, &flags);
+		if (!ok)
 			return "Publish error";
 
 		// XXX check there's only one audio and one video stream?
 
 		g_auto(str) sdp_out = STR_NULL;
-		bool ok = sdp_create(&sdp_out, ml, &flags);
+		ok = sdp_create(&sdp_out, ml, &flags);
 		if (!ok)
 			return "Publish error";
 
@@ -885,7 +891,7 @@ static const char *janus_videoroom_configure(struct websocket_message *wm, struc
 	}
 	else {
 		// reconfigure existing publisher
-		ml = janus_get_monologue(handle->id, call, call_get_monologue);
+		ml = janus_get_monologue(handle->id, call, NULL, janus_call_get_monologue);
 		if (!ml)
 			return "Not an existing publisher";
 	}
@@ -980,17 +986,17 @@ static const char *janus_videoroom_start(struct websocket_message *wm, struct ja
 	if (!feed_handle)
 		return "No such feed exists";
 
-	struct call_monologue *source_ml = janus_get_monologue(*feed_handle, call, call_get_monologue);
+	struct call_monologue *source_ml = janus_get_monologue(*feed_handle, call, NULL, janus_call_get_monologue);
 	if (!source_ml)
 		return "Feed not found";
 	// XXX verify that dest_ml is subscribed to source_ml
 
-	struct call_monologue *dest_ml = janus_get_monologue(handle->id, call, call_get_monologue);
+	struct call_monologue *dest_ml = janus_get_monologue(handle->id, call, NULL, janus_call_get_monologue);
 	if (!dest_ml)
 		return "Subscriber not found";
 
-	int ret = monologue_subscribe_answer(dest_ml, &flags, &streams);
-	if (ret)
+	bool ok = monologue_subscribe_answer(dest_ml, &flags, &streams);
+	if (!ok)
 		return "Failed to process subscription answer";
 
 	*successp = "event";
@@ -1041,7 +1047,7 @@ static const char *janus_videoroom_unpublish(struct websocket_message *wm, struc
 	// notify other publishers
 	janus_notify_publishers(room_id, handle->id, NULL, *feed_id, janus_notify_publishers_unpublished);
 
-	struct call_monologue *ml = janus_get_monologue(handle->id, call, call_get_monologue);
+	struct call_monologue *ml = janus_get_monologue(handle->id, call, NULL, janus_call_get_monologue);
 	if (ml)
 		monologue_destroy(ml);
 
@@ -1225,7 +1231,7 @@ void janus_rtc_up(struct call_monologue *ml) {
 		return;
 
 	// the monologue tag is the handle ID
-	uint64_t handle = str_to_ui(&ml->tag, 0);
+	uint64_t handle = str_to_ull(&ml->tag, 0);
 	if (!handle)
 		return;
 
@@ -1258,7 +1264,7 @@ void janus_media_up(struct call_media *media) {
 		return;
 
 	// the monologue tag is the handle ID
-	uint64_t handle = str_to_ui(&ml->tag, 0);
+	uint64_t handle = str_to_ull(&ml->tag, 0);
 	if (!handle)
 		return;
 
@@ -1360,7 +1366,7 @@ static void janus_destroy_handle(struct janus_handle *handle) {
 		call_t *call = call_get(&room->call_id);
 		if (call) {
 			// remove publisher monologue
-			struct call_monologue *ml = janus_get_monologue(handle_id, call, call_get_monologue);
+			struct call_monologue *ml = janus_get_monologue(handle_id, call, NULL, janus_call_get_monologue);
 			if (ml)
 				monologue_destroy(ml);
 
@@ -1377,7 +1383,7 @@ static void janus_destroy_handle(struct janus_handle *handle) {
 		call_t *call = call_get(&room->call_id);
 		if (call) {
 			// remove subscriber monologue
-			struct call_monologue *ml = janus_get_monologue(handle_id, call, call_get_monologue);
+			struct call_monologue *ml = janus_get_monologue(handle_id, call, NULL, janus_call_get_monologue);
 			if (ml)
 				monologue_destroy(ml);
 
@@ -1459,7 +1465,7 @@ static const char *janus_destroy(struct websocket_message *wm, JsonReader *reade
 	if (ht_session != session) {
 		if (ht_session) // return wrongly stolen session
 			t_hash_table_insert(janus_sessions, &ht_session->id, ht_session);
-		return "Sesssion ID not found"; // already removed/destroyed
+		return "Session ID not found"; // already removed/destroyed
 	}
 
 	janus_session_cleanup(session);
@@ -1628,7 +1634,7 @@ static const char *janus_trickle(JsonReader *reader, struct janus_session *sessi
 	// top-level structures first, with auto cleanup
 	g_auto(sdp_streams_q) streams = TYPED_GQUEUE_INIT;
 	g_autoptr(ng_buffer) ngbuf = ng_buffer_new(NULL);
-	bencode_buffer_init(&ngbuf->buffer);
+	arena_init(&ngbuf->buffer, g_malloc, g_free);
 	g_auto(sdp_ng_flags) flags;
 	call_ng_flags_init(&flags, OP_OTHER);
 
@@ -1640,7 +1646,7 @@ static const char *janus_trickle(JsonReader *reader, struct janus_session *sessi
 
 	// allocate and parse candidate
 	str cand_str;
-	cand_str = bencode_strdup_str(&ngbuf->buffer, candidate);
+	cand_str = arena_strdup_str(&ngbuf->buffer, candidate);
 	str_shift_cmp(&cand_str, "candidate:"); // skip prefix
 	if (!cand_str.len) // end of candidates
 		return NULL;
@@ -1657,12 +1663,12 @@ static const char *janus_trickle(JsonReader *reader, struct janus_session *sessi
 
 	g_autoptr(char) handle_buf = NULL;
 	handle_buf = g_strdup_printf("%" PRIu64, handle_id);
-	flags.from_tag = bencode_strdup_str(&ngbuf->buffer, handle_buf);
-	flags.call_id = bencode_strdup_str(&ngbuf->buffer, call_id);
+	flags.from_tag = arena_strdup_str(&ngbuf->buffer, handle_buf);
+	flags.call_id = arena_strdup_str(&ngbuf->buffer, call_id);
 
 	// populate and allocate a=mid
 	if (sdp_mid)
-		sp->media_id = bencode_strdup_str(&ngbuf->buffer, sdp_mid);
+		sp->media_id = arena_strdup_str(&ngbuf->buffer, sdp_mid);
 
 	// check m= line index
 	if (sdp_m_line >= 0)
@@ -1671,7 +1677,7 @@ static const char *janus_trickle(JsonReader *reader, struct janus_session *sessi
 	// ufrag can be given in-line or separately
 	sp->ice_ufrag = cand->ufrag;
 	if (!sp->ice_ufrag.len && ufrag)
-		sp->ice_ufrag = bencode_strdup_str(&ngbuf->buffer, ufrag);
+		sp->ice_ufrag = arena_strdup_str(&ngbuf->buffer, ufrag);
 
 	// finally do the update
 	trickle_ice_update(ngbuf, call, &flags, &streams);
@@ -1955,10 +1961,10 @@ const char *websocket_janus_post(struct websocket_message *wm) {
 		goto done;
 	if (!str_token_sep(&s, &uri, '/'))
 		goto done;
-	session_id = str_to_ui(&s, 0);
+	session_id = str_to_ull(&s, 0);
 	if (!str_token_sep(&s, &uri, '/'))
 		goto done;
-	handle_id = str_to_ui(&s, 0);
+	handle_id = str_to_ull(&s, 0);
 
 done:
 	return websocket_janus_process_json(wm, session_id, handle_id);

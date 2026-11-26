@@ -9,6 +9,7 @@
 #include "log_d.h"
 #include "rtplib.h"
 #include "codeclib.h"
+#include "codecmod.h"
 #include "ssrc.h"
 #include "rtcp.h"
 #include "call_interfaces.h"
@@ -142,8 +143,6 @@ struct dtx_packet {
 			struct transcode_packet *packet, struct media_packet *mp);
 };
 
-typedef int (*encoder_input_func_t)(encoder_t *enc, AVFrame *frame,
-		int (*callback)(encoder_t *, void *u1, void *u2), void *u1, void *u2);
 typedef int (*packet_input_func_t)(struct codec_ssrc_handler *ch, struct codec_ssrc_handler *input_ch,
 		struct transcode_packet *packet,
 		unsigned long ts_delay,
@@ -170,7 +169,6 @@ struct delay_frame {
 	int payload_type;
 	unsigned int clockrate;
 	uint32_t ts;
-	encoder_input_func_t encoder_func;
 	raw_input_func_t raw_func;
 	packet_input_func_t packet_func;
 	struct codec_handler *handler;
@@ -205,7 +203,6 @@ struct codec_ssrc_handler {
 	int ptime;
 	size_t bytes_per_packet;
 	struct codec_scheduler csch;
-	GString *sample_buffer;
 	struct dtx_buffer *dtx_buffer;
 	transcode_job_q async_jobs;
 	void (*codec_output_rtp_seq)(struct media_packet *mp, struct codec_scheduler *csch,
@@ -233,17 +230,20 @@ struct codec_ssrc_handler {
 	// DTMF send delay
 	unsigned long dtmf_first_duration;
 
+	// for audio player output
+	resample_t ap_resampler;
+
 	uint64_t skip_pts;
 
-	bool rtp_mark:1;
+	bool rtp_mark;
+	bool decode_only; // consumes without replacing: doesn't move the seq offset
 };
 struct transcode_packet {
 	seq_packet_t p; // must be first
 	unsigned long ts;
 	str *payload;
 	struct codec_handler *handler;
-	bool marker:1,
-	     bypass_seq:1;
+	bool bypass_seq;
 	tc_code (*packet_func)(struct codec_ssrc_handler *, struct codec_ssrc_handler *, struct transcode_packet *,
 			struct media_packet *);
 	int (*dup_func)(struct codec_ssrc_handler *, struct codec_ssrc_handler *, struct transcode_packet *,
@@ -329,8 +329,7 @@ static void __transcode_packet_free(struct transcode_packet *);
 static tc_code packet_decode(struct codec_ssrc_handler *, struct codec_ssrc_handler *,
 		struct transcode_packet *, struct media_packet *);
 static int packet_encoded_rtp(encoder_t *enc, void *u1, void *u2);
-static int packet_decoded_fifo(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
-static int packet_decoded_direct(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
+static int packet_decoded_encode(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
 static int packet_decoded_audio_player(decoder_t *decoder, AVFrame *frame, void *u1, void *u2);
 
 static void codec_touched(struct codec_store *cs, rtp_payload_type *pt);
@@ -434,6 +433,9 @@ static void __transform_handler_destroy(struct transform_handler *tfh) {
 		if (!ret || !(result = bencode_dictionary_get_str(ret, "result")).len || str_cmp(&result, "ok"))
 			ilog(LOG_WARN, "Failed to delete remote 'transform' session");
 	}
+
+	memory_arena_free_lw(tfh->call_id.s);
+	memory_arena_free_lw(tfh->tag.s);
 }
 
 static void __handler_shutdown(struct codec_handler *handler) {
@@ -453,7 +455,7 @@ static void __handler_shutdown(struct codec_handler *handler) {
 	handler->kernelize = false;
 	handler->transcoder = false;
 	handler->output_handler = handler; // reset to default
-	handler->packet_decoded = packet_decoded_fifo;
+	handler->packet_decoded = packet_decoded_encode;
 	handler->dtmf_payload_type = -1;
 	handler->real_dtmf_payload_type = -1;
 	handler->cn_payload_type = -1;
@@ -502,7 +504,7 @@ static struct codec_handler *__handler_new(const rtp_payload_type *pt, struct ca
 	handler->real_dtmf_payload_type = -1;
 	handler->cn_payload_type = -1;
 	handler->packet_encoded = packet_encoded_rtp;
-	handler->packet_decoded = packet_decoded_fifo;
+	handler->packet_decoded = packet_decoded_encode;
 	handler->media = media;
 	handler->i.payload_type = handler->source_pt.payload_type;
 	handler->i.sink = sink;
@@ -650,7 +652,7 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 
 		// create dedicated monologue and dedicated call_media to send media to the
 		// remote rtpengine and forward received media to its designated destination
-		tfh->transform_ml = call_get_or_create_monologue(call, STR_PTR("transform handler"));
+		tfh->transform_ml = call_get_or_create_monologue(call, &ml->call_id, STR_PTR("transform handler"));
 
 		tfh->transform_media = call_make_transform_media(tfh->transform_ml, &media->type, media->type_id,
 				&STR_NULL, &tcc->transform, &tcc->local_interface);
@@ -682,7 +684,7 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 	g_string_append(req, "e6:outputd5:codec");
 	append_pt(req, &handler->dest_pt);
 
-	__auto_type ps = tfh->transform_media->streams.head->data;
+	__auto_type ps = tfh->transform_media->streams.head;
 	__auto_type sock = &ps->selected_sfd->socket;
 
 	g_string_append(req, "eee11:destinationd");
@@ -717,12 +719,12 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 	str s = bencode_dictionary_get_str(ret, "call-id");
 	if (!s.len)
 		return "'transform' response didn't contain 'call-id'";
-	tfh->call_id = call_str_cpy(&s);
+	memory_arena_str_cpy_free(&tfh->call_id, &s);
 
 	s = bencode_dictionary_get_str(ret, "from-tag");
 	if (!s.len)
 		return "'transform' response didn't contain 'from-tag'";
-	tfh->tag = call_str_cpy(&s);
+	memory_arena_str_cpy_free(&tfh->tag, &s);
 
 	__auto_type remote_media = bencode_dictionary_get_expect(ret, "media", BENCODE_LIST);
 	if (!remote_media)
@@ -750,7 +752,7 @@ static const char *__make_transform_handler(struct codec_handler *handler) {
 		return "'transform' response media contained invalid 'address'";
 	tfh->remote.port = port;
 
-	ps = tfh->transform_media->streams.head->data;
+	ps = tfh->transform_media->streams.head;
 	ps->advertised_endpoint = ps->endpoint = tfh->remote;
 	PS_SET(ps, FILLED);
 
@@ -787,9 +789,9 @@ static bool __make_transcoder_full(struct codec_handler *handler, rtp_payload_ty
 		int cn_payload_type, int (*packet_decoded)(decoder_t *, AVFrame *, void *, void *),
 		struct ssrc_entry *(*ssrc_handler_new_func)(void *p))
 {
-	if (!codec_def_supported(handler->source_pt.codec_def))
+	if (!codec_supported(&handler->source_pt))
 		return false;
-	if (!codec_def_supported(dest->codec_def))
+	if (!codec_supported(dest))
 		return false;
 
 	// don't reset handler if it already matches what we want
@@ -895,7 +897,7 @@ static void __make_transcoder(struct codec_handler *handler, rtp_payload_type *d
 		int cn_payload_type)
 {
 	__make_transcoder_full(handler, dest, output_transcoders, dtmf_payload_type, pcm_dtmf_detect,
-			cn_payload_type, packet_decoded_fifo, __ssrc_handler_transcode_new);
+			cn_payload_type, packet_decoded_encode, __ssrc_handler_transcode_new);
 }
 static bool __make_audio_player_decoder(struct codec_handler *handler, rtp_payload_type *dest,
 		bool pcm_dtmf_detect)
@@ -977,7 +979,7 @@ struct codec_handler *codec_handler_make_playback(const rtp_payload_type *src_pt
 	handler->ssrc_handler->h.ssrc = ssrc;
 	while (handler->ssrc_handler->csch.first_ts == 0)
 		handler->ssrc_handler->csch.first_ts = ssl_random();
-	handler->ssrc_handler->rtp_mark = true;
+	handler->ssrc_handler->rtp_mark = true; // relevant for audio
 
 	ilogs(codec, LOG_DEBUG, "Created media playback context for " STR_FORMAT "/" STR_FORMAT
 		" -> " STR_FORMAT "/" STR_FORMAT "/%d",
@@ -1081,7 +1083,7 @@ void check_codec_list(supp_ht *supplemental_sinks, rtp_payload_type **pref_dest_
 	for (__auto_type l = sink->codecs.codec_prefs.head; l; l = l->next) {
 		rtp_payload_type *pt = l->data;
 		ensure_codec_def(pt, sink);
-		if (!codec_def_supported(pt->codec_def)) // not supported, next
+		if (!codec_supported(pt)) // not supported, next
 			continue;
 
 		// fix up ptime
@@ -1318,7 +1320,7 @@ static void __check_t38_gateway(struct call_media *pcm_media, struct call_media 
 	for (__auto_type l = pcm_media->codecs.codec_prefs.head; l; l = l->next) {
 		rtp_payload_type *pt = l->data;
 		struct codec_handler *handler = __get_pt_handler(pcm_media, pt, t38_media);
-		if (!codec_def_supported(pt->codec_def)) {
+		if (!codec_supported(pt)) {
 			// should not happen
 			ilogs(codec, LOG_WARN, "Unsupported codec " STR_FORMAT "/" STR_FORMAT
 				" for T.38 transcoding",
@@ -1333,7 +1335,6 @@ static void __check_t38_gateway(struct call_media *pcm_media, struct call_media 
 
 		__make_transcoder(handler, &pcm_media->t38_gateway->pcm_pt, NULL, -1, false, -1);
 
-		handler->packet_decoded = packet_decoded_direct;
 		handler->packet_encoded = packet_encoded_t38;
 	}
 }
@@ -1485,6 +1486,26 @@ static GTree *codec_make_prefs_tree(rtp_payload_type *pt, struct codec_store *cs
 	return ret;
 }
 
+static bool codec_update_audio_player_flags(struct call_media *sink, const sdp_ng_flags *flags) {
+	bool explicit_player = MEDIA_ISSET(sink, AUDIO_PLAYER) && !MEDIA_ISSET(sink, AUDIO_PLAYER_IMPLICIT);
+	MEDIA_CLEAR(sink, AUDIO_PLAYER_IMPLICIT);
+	if (explicit_player)
+		return true;
+	MEDIA_CLEAR(sink, AUDIO_PLAYER);
+
+	bool playing = media_player_is_active(sink);
+	if (media_has_inject_subscriptions(sink)
+			|| (playing && audio_player_is_active(sink))
+			|| (rtpe_config.use_audio_player == UAP_PLAY_MEDIA
+				&& ((flags && flags->opmode == OP_PLAY_MEDIA) || playing)))
+	{
+		MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
+		return true;
+	}
+	return false;
+}
+
+
 /**
  * receiver - media / sink - other_media
  * call must be locked in W
@@ -1497,6 +1518,8 @@ void __codec_handlers_update(struct call_media *source, struct call_media *sink,
 
 	if (!source_ml || !sink_ml)
 		return;
+
+	bool use_audio_player = codec_update_audio_player_flags(sink, a.flags);
 
 	/* required for updating the transcoding attrs of subscriber */
 	struct media_subscription *ms = call_get_media_subscription(source->media_subscribers_ht, sink);
@@ -1555,21 +1578,6 @@ void __codec_handlers_update(struct call_media *source, struct call_media *sink,
 	source->dtmf_count = 0;
 	GSList *passthrough_handlers = NULL;
 
-	// default choice of audio player usage is based on whether it was in use previously,
-	// overridden by signalling flags, overridden by global option
-	bool use_audio_player = !!MEDIA_ISSET(sink, AUDIO_PLAYER) && !MEDIA_ISSET(sink, AUDIO_PLAYER_IMPLICIT);
-
-	bool implicit_audio_player = false;
-	MEDIA_CLEAR(sink, AUDIO_PLAYER_IMPLICIT);
-
-	if (rtpe_config.use_audio_player == UAP_PLAY_MEDIA) {
-		// check for implicitly enabled player
-		if ((a.flags && a.flags->opmode == OP_PLAY_MEDIA) || (media_player_is_active(sink_ml))) {
-			use_audio_player = true;
-			implicit_audio_player = true;
-		}
-	}
-
 	// first gather info about what we can send
 	g_auto(supp_ht) supplemental_sinks_store = {0};
 	supp_ht supplemental_sinks = a.supp_sinks;
@@ -1626,11 +1634,11 @@ void __codec_handlers_update(struct call_media *source, struct call_media *sink,
 		struct codec_handler *handler = __get_pt_handler(source, pt, sink);
 
 		// check our own support for this codec
-		if (!codec_def_supported(pt->codec_def)) {
+		if (!codec_supported(pt)) {
 			// We don't support this codec ourselves (e.g. EVS with no DSP .so).
 			// If it is an EVS AMR-WB-IO source and the sink offers AMR-WB, we can
 			// still bridge it by licensing-safe re-framing (no EVS DSP). This is
-			// decoupled from codec_def_supported on purpose.
+			// decoupled from codec_supported on purpose.
 			rtp_payload_type *reframe_sink = __reframe_pt_is_evs_io(pt)
 					? __reframe_find_amr_wb_sink(sink) : NULL;
 			if (reframe_sink) {
@@ -1894,8 +1902,8 @@ transcode:
 				|| (sink_pt->codec_def && sink_pt->codec_def->evs))
 		{
 			bool dsp_ok = rtpe_config.evs_allow_dsp_transcode
-				&& codec_def_supported(pt->codec_def)
-				&& codec_def_supported(sink_pt->codec_def);
+				&& codec_supported(pt)
+				&& codec_supported(sink_pt);
 			if (!dsp_ok) {
 				ilogs(codec, LOG_INFO, "Not transcoding EVS " STR_FORMAT " -> "
 						STR_FORMAT " via the DSP (%s); using passthrough",
@@ -1911,12 +1919,12 @@ transcode:
 		}
 
 		// enable audio player if not explicitly disabled
-		if ((rtpe_config.use_audio_player == UAP_TRANSCODING
+		if (!use_audio_player && ((rtpe_config.use_audio_player == UAP_TRANSCODING
 					&& (!a.flags || a.flags->audio_player != AP_OFF))
-				|| (a.flags && a.flags->audio_player == AP_TRANSCODING))
+				|| (a.flags && a.flags->audio_player == AP_TRANSCODING)))
 		{
 			use_audio_player = true;
-			implicit_audio_player = true;
+			MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
 		}
 
 		if (use_audio_player) {
@@ -1968,30 +1976,12 @@ next:
 		MEDIA_CLEAR(sink, AUDIO_PLAYER);
 		audio_player_stop(sink);
 	}
-	else if (implicit_audio_player)
-		MEDIA_SET(sink, AUDIO_PLAYER_IMPLICIT);
 
 	if (is_transcoding) {
 		if (a.reset_transcoding && ms)
 			ms->attrs.transcoding = true;
 
-		for (__auto_type l = source->codecs.codec_prefs.head; l; ) {
-			rtp_payload_type *pt = l->data;
-
-			if (codec_def_supported(pt->codec_def)) {
-				// supported
-				l = l->next;
-				continue;
-			}
-
-			ilogs(codec, LOG_DEBUG, "Stripping unsupported codec " STR_FORMAT
-					" due to active transcoding",
-					STR_FMT(&pt->encoding));
-			codec_touched(&source->codecs, pt);
-			l = __codec_store_delete_link(l, &source->codecs);
-		}
-
-		if (!use_audio_player || !pref_dest_codec) {
+		if (!use_audio_player || !pref_dest_codec || sink->type_id != MT_AUDIO) {
 			// we have to translate RTCP packets
 			source->rtcp_handler = rtcp_transcode_handler;
 
@@ -2090,7 +2080,7 @@ bool codec_handler_transform(struct call_media *receiver, ng_codecs_q *q) {
 
 		if (!rtp_payload_type_eq_nf(input, output)) {
 #ifdef WITH_TRANSCODING
-			if (!codec_def_supported(input->codec_def) || !codec_def_supported(output->codec_def))
+			if (!codec_supported(input) || !codec_supported(output))
 				return false;
 			codec_store_add_raw(&receiver->codecs, rtp_payload_type_dup(input));
 			__make_transcoder(handler, output, NULL, -1, false, -1);
@@ -2189,19 +2179,21 @@ void mqtt_timer_start(struct mqtt_timer **mqtp, call_t *call, struct call_media 
 
 
 // master lock held in W
+__attribute__((nonnull(1)))
 static void codec_timer_stop(struct codec_timer **ctp) {
-	if (!ctp)
-		return;
 	obj_release(*ctp);
 }
+
 // master lock held in W
+__attribute__((nonnull(1)))
 void rtcp_timer_stop(struct rtcp_timer **rtp) {
 	codec_timer_stop((struct codec_timer **) rtp);
 }
+
+__attribute__((nonnull(1)))
 void mqtt_timer_stop(struct mqtt_timer **mqtp) {
 	codec_timer_stop((struct codec_timer **) mqtp);
 }
-
 
 
 
@@ -2330,6 +2322,13 @@ static int handler_func_passthrough(struct codec_handler *h, struct media_packet
 
 	ML_CLEAR(mp->media->monologue, DTMF_INJECTION_ACTIVE);
 
+	// substitute a fixed egress SSRC. done here rather than in the SSRC
+	// passthrough handler as that one is only built with transcoding support.
+	if (mp->rtp && mp->media_out->fixed_egress_ssrc && mp->ssrc_out) {
+		mp->rtp->ssrc = htonl(mp->ssrc_out->h.ssrc);
+		mp->rtp->seq_num = htons(ntohs(mp->rtp->seq_num) + mp->ssrc_out->seq_diff);
+	}
+
 	__buffer_delay_raw(h->delay_buffer, h, codec_add_raw_packet, mp, h->source_pt.clock_rate);
 
 	return 0;
@@ -2438,7 +2437,7 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 	packet->payload = str_dup(&mp->payload);
 	uint32_t packet_ts = ntohl(mp->rtp->timestamp);
 	packet->ts = packet_ts;
-	packet->marker = (mp->rtp->m_pt & 0x80) ? true : false;
+	packet->p.marker = (mp->rtp->m_pt & 0x80) ? true : false;
 
 	atomic64_inc_na(&ssrc_in->stats->packets);
 	atomic64_add_na(&ssrc_in->stats->bytes, mp->payload.len);
@@ -2473,7 +2472,8 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 		seq = g_hash_table_lookup(ssrc_in->sequencers, mp->media_out);
 	if (!seq) {
 		seq = g_new0(__typeof(*seq), 1);
-		packet_sequencer_init(seq, (GDestroyNotify) __transcode_packet_free);
+		packet_sequencer_init(seq, (void (*)(seq_packet_t *)) __transcode_packet_free,
+				h->source_pt.codec_def->media_type == MT_VIDEO ? true : false);
 		g_hash_table_insert(ssrc_in->sequencers, mp->media_out, seq);
 		ssrc_in->media_cache = mp->media_out;
 		ssrc_in->sequencer_cache = seq;
@@ -2482,12 +2482,12 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 		if(stats_ext_seq) {
 			seq->roc = stats_ext_seq>>16;
 			seq->ext_seq = stats_ext_seq-1;
-			seq->seq = stats_ext_seq & 0xffff;
-			ilog(LOG_DEBUG, "transcode: restoring sequencer, roc: %d ext_seq: %u seq: %u", seq->roc, seq->ext_seq, seq->seq);
+			seq->a_seq = stats_ext_seq & 0xffff;
+			ilog(LOG_DEBUG, "transcode: restoring sequencer, roc: %d ext_seq: %u seq: %u", seq->roc, seq->ext_seq, seq->a_seq);
 		}
 	}
 
-	uint16_t seq_ori = (seq->seq < 0) ? 0 : seq->seq;
+	uint16_t seq_ori = (seq->a_seq == -1u) ? 0 : seq->a_seq;
 	int seq_ret = packet_sequencer_insert(seq, &packet->p);
 	if (seq_ret < 0) {
 		// dupe
@@ -2587,14 +2587,18 @@ static int __handler_func_sequencer(struct media_packet *mp, struct transcode_pa
 		}
 
 		ssrc_in->packets_lost = seq->lost_count;
-		atomic_set_na(&ssrc_in->stats->ext_seq, seq->ext_seq);
+		// stats->ext_seq is the SRTP receive index (packet_index() in rtp.c and the
+		// kernel module) and is already updated for every received packet. The
+		// sequencer's position is an emission position that can legitimately move
+		// backwards, so it must not be written into the receive index.
 
 		ilogs(transcoding, LOG_DEBUG, "Processing RTP packet: seq %u, TS %lu",
 				packet->p.seq, packet->ts);
 
 		if (seq_ret == 1) {
 			// seq reset - update output seq. we keep our output seq clean
-			ssrc_out->seq_diff -= packet->p.seq - seq_ori;
+			if (!ch->decode_only)
+				ssrc_out->seq_diff -= packet->p.seq - seq_ori;
 			seq_ret = 0;
 		}
 
@@ -2831,16 +2835,17 @@ static int codec_add_dtmf_packet(struct codec_ssrc_handler *ch, struct codec_ssr
 
 skip:
 	ssrc_entry_release(output_ch);
+	size_t ext_len = mp->sink.rtpext->length(mp);
 	char *buf = bufferpool_alloc(media_bufferpool,
-			packet->payload->len + sizeof(struct rtp_header) + RTP_BUFFER_TAIL_ROOM);
-	memcpy(buf + sizeof(struct rtp_header), packet->payload->s, packet->payload->len);
+			packet->payload->len + sizeof(struct rtp_header) + ext_len + RTP_BUFFER_TAIL_ROOM);
+	memcpy(buf + sizeof(struct rtp_header) + ext_len, packet->payload->s, packet->payload->len);
 	if (packet->bypass_seq) // inject original seq
 		codec_output_rtp(mp, &ch->csch, packet->handler ? : h, buf, packet->payload->len, packet->ts,
-				(struct rtp_markers) { .marker = packet->marker },
+				(struct rtp_markers) { .marker = packet->p.marker },
 				packet->p.seq, -1, payload_type, ts_delay);
 	else // use our own sequencing
 		input_ch->codec_output_rtp_seq(mp, &ch->csch, packet->handler ? : h, buf, packet->payload->len, packet->ts,
-				(struct rtp_markers) { .marker = packet->marker },
+				(struct rtp_markers) { .marker = packet->p.marker },
 				payload_type, ts_delay);
 	mp->ssrc_out->seq_diff++;
 
@@ -2892,8 +2897,13 @@ static int packet_dtmf_event(struct codec_ssrc_handler *ch, struct codec_ssrc_ha
 {
 	LOCK(&mp->media->dtmf_lock);
 
-	if (mp->media->dtmf_ts == packet->ts)
+	if (mp->media->dtmf_ts == packet->ts) {
+		// The event is deduplicated per media, but suppression is tracked per
+		// input handler. Clear it for every destination that saw this event.
+		if (input_ch->dtmf_start_ts == packet->ts)
+			input_ch->dtmf_start_ts = 0;
 		return 1; // ignore already processed events
+	}
 
 	int ret = dtmf_event_packet(mp, packet->payload, ch->handler->source_pt.clock_rate, packet->ts);
 	if (G_UNLIKELY(ret == -1)) // error
@@ -2963,7 +2973,7 @@ static tc_code packet_dtmf(struct codec_ssrc_handler *ch, struct codec_ssrc_hand
 				dup->bypass_seq = false;
 				dup->ts = ts;
 				if (is_dtmf == 1)
-					dup->marker = true;
+					dup->p.marker = true;
 
 				tc_code ret = TCC_OK;
 
@@ -3140,7 +3150,7 @@ bool codec_parse_payload_type(rtp_payload_type *pt, const str *codec_str) {
 }
 
 rtp_payload_type *codec_make_payload_type(const str *codec_str, enum media_type type) {
-	__auto_type pt = memory_arena_alloc0(rtp_payload_type);
+	__auto_type pt = memory_arena_alloc0_lw(rtp_payload_type);
 
 	if (!codec_parse_payload_type(pt, codec_str)) {
 		payload_type_free(pt);
@@ -3160,10 +3170,16 @@ void codec_init_payload_type(rtp_payload_type *pt, enum media_type type) {
 	if (def) {
 		if (!pt->clock_rate)
 			pt->clock_rate = def->default_clockrate;
+		if (!pt->time_base)
+			pt->time_base = def->default_fps ?: pt->clock_rate;
 		if (!pt->channels)
 			pt->channels = def->default_channels;
 		if (pt->ptime <= 0)
 			pt->ptime = def->default_ptime;
+		if (!pt->height)
+			pt->height = def->default_height;
+		if (!pt->width)
+			pt->width = def->default_width;
 		if (!pt->format_parameters.s && def->default_fmtp)
 			pt->format_parameters = STR(def->default_fmtp);
 
@@ -3207,17 +3223,17 @@ void codec_init_payload_type(rtp_payload_type *pt, enum media_type type) {
 				pt->clock_rate);
 
 	// allocate strings
-	pt->encoding = call_str_cpy(&pt->encoding);
-	pt->encoding_with_params = call_str_cpy_c(full_encoding);
-	pt->encoding_with_full_params = call_str_cpy_c(full_full_encoding);
-	pt->encoding_parameters = call_str_cpy_c(params);
-	pt->format_parameters = call_str_cpy(&pt->format_parameters);
-	pt->codec_opts = call_str_cpy(&pt->codec_opts);
+	pt->encoding = memory_arena_str_cpy_lw(&pt->encoding);
+	pt->encoding_with_params = memory_arena_str_cpy_c_lw(full_encoding);
+	pt->encoding_with_full_params = memory_arena_str_cpy_c_lw(full_full_encoding);
+	pt->encoding_parameters = memory_arena_str_cpy_c_lw(params);
+	pt->format_parameters = memory_arena_str_cpy_lw(&pt->format_parameters);
+	pt->codec_opts = memory_arena_str_cpy_lw(&pt->codec_opts);
 
 	// allocate everything from the rtcp-fb list
-	for (GList *l = pt->rtcp_fb.head; l; l = l->next) {
+	for (__auto_type l = pt->rtcp_fb.head; l; l = l->next) {
 		str *fb = l->data;
-		l->data = call_str_dup(fb);
+		l->data = memory_arena_str_dup_lw(fb);
 	}
 }
 
@@ -3452,12 +3468,12 @@ INLINE struct codec_ssrc_handler *ssrc_handler_get(struct codec_ssrc_handler *ch
 // consumes frame
 // `frame` can be NULL (discarded/lost packet)
 static void __buffer_delay_frame(struct delay_buffer *dbuf, struct codec_ssrc_handler *ch,
-		encoder_input_func_t input_func, AVFrame *frame, struct media_packet *mp, uint32_t ts)
+		AVFrame *frame, struct media_packet *mp, uint32_t ts)
 {
 	if (__buffer_delay_do_direct(dbuf)) {
 		// input now
 		if (frame) {
-			input_func(ch->encoder, frame, ch->handler->packet_encoded, ch, mp);
+			encoder_input_data(ch->encoder, frame, ch->handler->packet_encoded, ch, mp);
 			av_frame_free(&frame);
 		}
 		return;
@@ -3465,7 +3481,6 @@ static void __buffer_delay_frame(struct delay_buffer *dbuf, struct codec_ssrc_ha
 
 	struct delay_frame *dframe = g_new0(__typeof(*dframe), 1);
 	dframe->frame = frame;
-	dframe->encoder_func = input_func;
 	dframe->ts = ts;
 	dframe->ch = ssrc_handler_get(ch);
 	dframe->handler = ch->handler;
@@ -3591,7 +3606,8 @@ static bool __buffer_dtx(struct dtx_buffer *dtxb, struct codec_ssrc_handler *dec
 
 	unsigned long ts = packet ? packet->ts : 0;
 
-	if (!mp->ssrc_out->seq_set) {
+	// Discard entries have no packet; initialize sequencing with the first real packet.
+	if (packet && !mp->ssrc_out->seq_set) {
 		mp->ssrc_out->seq_set = true;
 		mp->ssrc_out->seq_out = packet->p.seq;
 	}
@@ -3677,9 +3693,13 @@ static void dtx_packet_free(struct dtx_packet *dtxp) {
 	ssrc_entry_release(dtxp->input_handler);
 	g_free(dtxp);
 }
+
+__attribute__((nonnull(1)))
 static void delay_buffer_stop(struct delay_buffer **pcmbp) {
 	codec_timer_stop((struct codec_timer **) pcmbp);
 }
+
+__attribute__((nonnull(1)))
 static void dtx_buffer_stop(struct dtx_buffer **dtxbp) {
 	codec_timer_stop((struct codec_timer **) dtxbp);
 }
@@ -3839,9 +3859,9 @@ static void delay_packet_manipulate(struct delay_frame *dframe) {
 static void __delay_frame_process(struct delay_buffer *dbuf, struct delay_frame *dframe) {
 	struct codec_ssrc_handler *csh = dframe->ch;
 
-	if (csh && csh->handler && csh->encoder && dframe->encoder_func) {
+	if (csh && csh->handler && csh->encoder) {
 		delay_frame_manipulate(dframe);
-		dframe->encoder_func(csh->encoder, dframe->frame, csh->handler->packet_encoded,
+		encoder_input_data(csh->encoder, dframe->frame, csh->handler->packet_encoded,
 				csh, &dframe->mp);
 	}
 	else if (dframe->raw_func) {
@@ -4179,7 +4199,7 @@ static void __dtx_send_later(struct codec_timer *ct) {
 		// release and try again
 		mutex_unlock(&dtxb->lock);
 
-		if (call && mp_copy.ssrc_out) {
+		if (call && mp_copy.ssrc_out && !ch->decode_only) {
 			// packet consumed - track seq
 			rwlock_lock_r(&call->master_lock);
 			__ssrc_lock_both(&mp_copy);
@@ -4215,6 +4235,8 @@ static void __dtx_send_later(struct codec_timer *ct) {
 
 	rwlock_lock_r(&call->master_lock);
 	__ssrc_lock_both(&mp_copy);
+
+	mp_copy.dtx = true;
 
 	if (dtxp) {
 		ilogs(dtx, LOG_DEBUG, "Decoding DTX-buffered RTP packet (TS %lu) now; "
@@ -4255,8 +4277,17 @@ static void __dtx_send_later(struct codec_timer *ct) {
 			mutex_unlock(&dtxb->lock);
 		}
 	}
-	if (ch && ch->encoder && mp_copy.ssrc_out)
-		mp_copy.ssrc_out->ts_out = ch->encoder->next_pts + ch->csch.first_ts;
+
+	if (ch && mp_copy.ssrc_out) {
+		// The decoder may feed a different output encoder. Use this listener's
+		// RTP clock, including the encoder's sample-to-RTP clock conversion.
+		struct codec_ssrc_handler *output_ch = __output_ssrc_handler(ch, &mp_copy);
+		if (output_ch->encoder)
+			mp_copy.ssrc_out->ts_out = output_ch->csch.first_ts
+					+ fraction_divl(output_ch->encoder->next_pts,
+							&output_ch->encoder->clockrate_fact);
+		ssrc_entry_release(output_ch);
+	}
 
 	mutex_lock(&dtxb->lock);
 
@@ -4540,7 +4571,7 @@ static void async_chain_finish(AVPacket *pkt, void *async_cb_obj) {
 		__ssrc_lock_both(&j->mp);
 
 		static const struct fraction chain_fact = {1,1};
-		packet_encoded_packetize(pkt, j->ch, &j->mp, packetizer_passthrough, NULL, &chain_fact,
+		packet_encoded_packetize(pkt, j->ch, &j->mp, &packetizer_passthrough, NULL, &chain_fact,
 				packet_encoded_tx);
 
 		__ssrc_unlock_both(&j->mp);
@@ -4552,6 +4583,7 @@ static void async_chain_finish(AVPacket *pkt, void *async_cb_obj) {
 }
 
 static bool __ssrc_handler_decode_common(struct codec_ssrc_handler *ch, struct codec_handler *h,
+		const format_t *dec_format,
 		const format_t *enc_format)
 {
 	if (h->pcm_dtmf_detect) {
@@ -4564,7 +4596,7 @@ static bool __ssrc_handler_decode_common(struct codec_ssrc_handler *ch, struct c
 			dtmf_rx_set_realtime_callback(ch->dtmf_dsp, __dtmf_dsp_callback, ch);
 	}
 
-	ch->decoder = decoder_new_fmtp(h->source_pt.codec_def, h->source_pt.clock_rate, h->source_pt.channels,
+	ch->decoder = decoder_new_fmtp(h->source_pt.codec_def, dec_format,
 			h->source_pt.ptime,
 			enc_format, &h->source_pt.format,
 			&h->source_pt.format_parameters, &h->source_pt.codec_opts);
@@ -4593,7 +4625,7 @@ static bool __ssrc_handler_decode_common(struct codec_ssrc_handler *ch, struct c
 static struct ssrc_entry *__ssrc_handler_transcode_new(void *p) {
 	struct codec_handler *h = p;
 
-	if (!codec_def_supported(h->source_pt.codec_def) || !codec_def_supported(h->dest_pt.codec_def))
+	if (!codec_supported(&h->source_pt) || !codec_supported(&h->dest_pt))
 		return NULL;
 
 	ilogs(codec, LOG_DEBUG, "Creating SSRC transcoder from %s/%u/%i to "
@@ -4606,26 +4638,35 @@ static struct ssrc_entry *__ssrc_handler_transcode_new(void *p) {
 	__auto_type ch = obj_alloc0(struct codec_ssrc_handler, __free_ssrc_handler);
 	ch->handler = h;
 	ch->ptime = h->dest_pt.ptime;
-	ch->sample_buffer = g_string_new("");
-	ch->bitrate = h->dest_pt.bitrate ? : h->dest_pt.codec_def->default_bitrate;
+	ch->bitrate = h->dest_pt.bitrate ?: h->dest_pt.codec_def->default_bitrate;
 	ch->codec_output_rtp_seq = codec_output_rtp_seq_passthrough;
 
 	format_t dec_format = {
 		.clockrate = h->source_pt.clock_rate,
 		.channels = h->source_pt.channels,
 		.format = -1,
+		.width = h->source_pt.width,
+		.height = h->source_pt.height,
+		.pix_fmt = -1,
+		.time_base = h->source_pt.time_base,
 	};
 	format_t enc_format = {
 		.clockrate = h->dest_pt.clock_rate,
 		.channels = h->dest_pt.channels,
 		.format = -1,
+		.width = h->dest_pt.width,
+		.height = h->dest_pt.height,
+		.pix_fmt = -1,
+		.time_base = h->dest_pt.time_base,
 	};
 
-	// see if there's a complete codec chain usable for this
-	if (!h->pcm_dtmf_detect)
-		ch->chain = codec_cc_new(h->source_pt.codec_def, &dec_format,
-				h->dest_pt.codec_def, &enc_format,
-				ch->bitrate, ch->ptime, async_chain_start, async_chain_finish);
+	if (h->dest_pt.codec_def->media_type == MT_AUDIO) {
+		// see if there's a complete codec chain usable for this
+		if (!h->pcm_dtmf_detect)
+			ch->chain = codec_cc_new(h->source_pt.codec_def, &dec_format,
+					h->dest_pt.codec_def, &enc_format,
+					ch->bitrate, ch->ptime, async_chain_start, async_chain_finish);
+	}
 
 	if (ch->chain) {
 		ilogs(codec, LOG_DEBUG, "Using codec chain to transcode from " STR_FORMAT "/" STR_FORMAT
@@ -4651,15 +4692,19 @@ static struct ssrc_entry *__ssrc_handler_transcode_new(void *p) {
 				&h->dest_pt.codec_opts))
 		goto err;
 
-	if (!__ssrc_handler_decode_common(ch, h, &ch->encoder_format))
+	if (!__ssrc_handler_decode_common(ch, h, &dec_format, &ch->encoder_format))
 		goto err;
 
 	ch->bytes_per_packet = (ch->encoder->samples_per_packet ?: ch->encoder->samples_per_frame)
 		* h->dest_pt.codec_def->bits_per_sample / 8;
 
-	ilogs(codec, LOG_DEBUG, "Encoder created with clockrate %i, %i channels, using sample format %i "
+	ilogs(codec, LOG_DEBUG, "Encoder created with clockrate %i, %i channels using sample format %i, "
+			"or size %dx%d, using pixel format %d "
 			"(ptime %i for %i samples per frame and %i samples (%zu bytes) per packet, bitrate %i)",
-			ch->encoder_format.clockrate, ch->encoder_format.channels, ch->encoder_format.format,
+			ch->encoder_format.clockrate, ch->encoder_format.channels,
+			ch->encoder_format.format,
+			ch->encoder_format.width, ch->encoder_format.height,
+			ch->encoder_format.pix_fmt,
 			ch->ptime, ch->encoder->samples_per_frame, ch->encoder->samples_per_packet,
 			ch->bytes_per_packet, ch->bitrate);
 
@@ -4678,6 +4723,7 @@ static struct ssrc_entry *__ssrc_handler_decode_new(void *p) {
 
 	__auto_type ch = obj_alloc0(struct codec_ssrc_handler, __free_ssrc_handler);
 	ch->handler = h;
+	ch->decode_only = true;
 	ch->ptime = h->dest_pt.ptime;
 
 	format_t dest_format = {
@@ -4686,7 +4732,13 @@ static struct ssrc_entry *__ssrc_handler_decode_new(void *p) {
 		.format = AV_SAMPLE_FMT_S16,
 	};
 
-	if (!__ssrc_handler_decode_common(ch, h, &dest_format))
+	format_t dec_format = {
+		.clockrate = h->source_pt.clock_rate,
+		.channels = h->source_pt.channels,
+		.format = -1,
+	};
+
+	if (!__ssrc_handler_decode_common(ch, h, &dec_format, &dest_format))
 		goto err;
 
 	return &ch->h;
@@ -4713,8 +4765,6 @@ static void __free_ssrc_handler(struct codec_ssrc_handler *ch) {
 		encoder_free(ch->encoder);
 	}
 	codec_cc_free(&ch->chain);
-	if (ch->sample_buffer)
-		g_string_free(ch->sample_buffer, TRUE);
 	if (ch->dtmf_dsp)
 		dtmf_rx_free(ch->dtmf_dsp);
 	resample_shutdown(&ch->dtmf_resampler);
@@ -4722,11 +4772,12 @@ static void __free_ssrc_handler(struct codec_ssrc_handler *ch) {
 	t_queue_clear_full(&ch->silence_events, silence_event_free);
 	t_queue_clear(&ch->async_jobs);
 	dtx_buffer_stop(&ch->dtx_buffer);
+	resample_shutdown(&ch->ap_resampler);
 }
 
 
 void packet_encoded_packetize(AVPacket *pkt, struct codec_ssrc_handler *ch, struct media_packet *mp,
-		packetizer_f pkt_f, void *pkt_f_data, const struct fraction *cr_fact,
+		packetizer_t *pktzer, void *pkt_f_data, const struct fraction *cr_fact,
 		void (*tx_f)(struct codec_ssrc_handler *, struct media_packet *, str *,
 			char *, size_t, int64_t pts, int64_t duration,
 			const struct fraction *cr_fact))
@@ -4750,8 +4801,8 @@ void packet_encoded_packetize(AVPacket *pkt, struct codec_ssrc_handler *ch, stru
 		if (in_pkt)
 			ilogs(transcoding, LOG_DEBUG, "Adding %i bytes to packetizer", in_pkt->size);
 		int64_t pts, duration;
-		int ret = pkt_f(in_pkt, ch->sample_buffer, &inout, ch->bytes_per_packet, pkt_f_data, &pts,
-				&duration);
+		int ret = pktzer->fn(in_pkt, &inout, ch->bytes_per_packet, pkt_f_data, &pts,
+				&duration, &ch->rtp_mark);
 
 		if (G_UNLIKELY(ret == -1 || pts == AV_NOPTS_VALUE)) {
 			// nothing
@@ -4863,6 +4914,11 @@ static void packet_encoded_tx(struct codec_ssrc_handler *ch, struct media_packet
 		if (!repeats)
 			break;
 	} while (repeats--);
+
+	// Async decoding may finish after the DTX timer saved the encoder state.
+	// Refresh the next RTP timestamp when the output packet is actually encoded.
+	if (mp->dtx && !is_dtmf)
+		mp->ssrc_out->ts_out = ch->csch.first_ts + fraction_divl(pts + duration, cr_fact);
 }
 
 
@@ -4911,8 +4967,7 @@ static void __dtmf_detect(struct codec_ssrc_handler *ch, AVFrame *frame) {
 		av_frame_free(&dsp_frame);
 }
 
-static int packet_decoded_common(decoder_t *decoder, AVFrame *frame, void *u1, void *u2,
-		encoder_input_func_t input_func)
+static int packet_decoded_encode(decoder_t *decoder, AVFrame *frame, void *u1, void *u2)
 {
 	struct codec_ssrc_handler *ch = u1;
 	struct media_packet *mp = u2;
@@ -4970,7 +5025,7 @@ static int packet_decoded_common(decoder_t *decoder, AVFrame *frame, void *u1, v
 
 	uint32_t ts = frame->pts + ch->csch.first_ts;
 	__buffer_delay_frame(h->input_handler ? h->input_handler->delay_buffer : h->delay_buffer,
-			ch, input_func, frame, mp, ts);
+			ch, frame, mp, ts);
 	frame = NULL; // consumed
 
 discard:
@@ -4980,12 +5035,7 @@ discard:
 	return 0;
 }
 
-static int packet_decoded_fifo(decoder_t *decoder, AVFrame *frame, void *u1, void *u2) {
-	return packet_decoded_common(decoder, frame, u1, u2, encoder_input_fifo);
-}
-static int packet_decoded_direct(decoder_t *decoder, AVFrame *frame, void *u1, void *u2) {
-	return packet_decoded_common(decoder, frame, u1, u2, encoder_input_data);
-}
+
 static int packet_decoded_audio_player(decoder_t *decoder, AVFrame *frame, void *u1, void *u2) {
 	struct codec_ssrc_handler *ch = u1;
 	struct media_packet *mp = u2;
@@ -4999,7 +5049,7 @@ static int packet_decoded_audio_player(decoder_t *decoder, AVFrame *frame, void 
 		return 0;
 	}
 
-	audio_player_add_frame(m->audio_player, ch->h.ssrc, frame);
+	audio_player_add_frame(m->audio_player, ch->h.ssrc, frame, &ch->ap_resampler);
 	// XXX error checking/reporting
 
 	return 0;
@@ -5019,19 +5069,24 @@ static tc_code __rtp_decode_direct(struct codec_ssrc_handler *ch, struct codec_s
 			AVPacket *pkt = codec_cc_input_data(ch->chain, packet->payload, packet->ts,
 					/* x, y, z: */ ch, input_ch, mp);
 			if (pkt) {
-				packet_encoded_packetize(pkt, ch, mp, packetizer_passthrough, NULL, &chain_fact,
+				packet_encoded_packetize(pkt, ch, mp, &packetizer_passthrough, NULL, &chain_fact,
 						packet_encoded_tx);
 				av_packet_unref(pkt);
 			}
 		}
 		else {
-			int ret = decoder_input_data_ptime(ch->decoder, packet->payload, packet->ts, &mp->ptime,
+			int ret = decoder_input_data_ptime(ch->decoder,
+					packet->payload,
+					packet->ts,
+					&mp->ptime,
+					packet->p.marker,
 					ch->handler->packet_decoded,
 					ch, mp);
 			code = ret == 0 ? TCC_OK : TCC_ERR;
 		}
 	}
-	__buffer_delay_seq(input_ch->handler->delay_buffer, mp, -1);
+	if (!ch->decode_only) // consumed, not replaced: doesn't count towards the seq offset
+		__buffer_delay_seq(input_ch->handler->delay_buffer, mp, -1);
 	return code;
 }
 static tc_code __rtp_decode_async(struct codec_ssrc_handler *ch, struct codec_ssrc_handler *input_ch,
@@ -5147,6 +5202,13 @@ void __codec_update_media_source_handlers(struct call_media *sink_media, struct 
 		__media_unconfirm(source_media, "updating codec source handlers");
 	}
 
+#ifdef WITH_TRANSCODING
+	if (!sink_media->media_subscriptions.head)
+		codec_update_audio_player_flags(sink_media, a.flags);
+	if (!MEDIA_ISSET(sink_media, AUDIO_PLAYER) && !MEDIA_ISSET(sink_media, AUDIO_PLAYER_IMPLICIT))
+		audio_player_stop(sink_media);
+#endif
+
 	__media_unconfirm(sink_media, "updating codec source handlers");
 }
 
@@ -5187,6 +5249,9 @@ void codec_calc_jitter(struct ssrc_entry_call *ssrc, unsigned long ts, unsigned 
 		ssrc->jitter += d - ((ssrc->jitter + 8) >> 4);
 }
 static void codec_calc_lost(struct ssrc_entry_call *ssrc, uint16_t seq) {
+	if (!ssrc)
+		return;
+
 	LOCK(&ssrc->h.lock);
 
 	// XXX shared code from kernel module
@@ -5298,6 +5363,7 @@ static int handler_func_transcode(struct codec_handler *h, struct media_packet *
 
 static int handler_func_playback(struct codec_handler *h, struct media_packet *mp) {
 	decoder_input_data(h->ssrc_handler->decoder, &mp->payload, mp->rtp->timestamp,
+			!!(mp->rtp->m_pt & 0x80),
 			h->packet_decoded, h->ssrc_handler, mp);
 	return 0;
 }
@@ -5310,6 +5376,7 @@ static int handler_func_inject_dtmf(struct codec_handler *h, struct media_packet
 	if (!ch)
 		return 0;
 	decoder_input_data(ch->decoder, &mp->payload, mp->rtp->timestamp,
+			false, // XXX move marker handling here?
 			h->packet_decoded, ch, mp);
 	ssrc_entry_release(ch);
 	return 0;
@@ -5342,7 +5409,8 @@ static rtp_payload_type *codec_make_payload_type_sup(const str *codec_str, struc
 		goto err;
 	if (!ret->codec_def->support_encoding)
 		goto err;
-	if (ret->codec_def->default_channels <= 0 || ret->codec_def->default_clockrate < 0)
+	if ((ret->codec_def->default_channels <= 0 || ret->codec_def->default_clockrate < 0)
+			&& (ret->codec_def->default_width <= 0 || ret->codec_def->default_height < 0))
 		goto err;
 
 	return ret;
@@ -5394,12 +5462,19 @@ static rtp_payload_type *codec_add_payload_type(const str *codec, struct call_me
 
 
 void payload_type_clear(rtp_payload_type *p) {
-	g_queue_clear(&p->rtcp_fb);
+	t_queue_clear_full(&p->rtcp_fb, memory_arena_str_dup_free_lw);
+	memory_arena_free_lw(p->encoding.s);
+	memory_arena_free_lw(p->encoding_with_params.s);
+	memory_arena_free_lw(p->encoding_with_full_params.s);
+	memory_arena_free_lw(p->encoding_parameters.s);
+	memory_arena_free_lw(p->format_parameters.s);
+	memory_arena_free_lw(p->codec_opts.s);
 	ZERO(*p);
 	p->payload_type = -1;
 }
 void payload_type_free(rtp_payload_type *p) {
 	payload_type_clear(p);
+	memory_arena_free_lw(p);
 }
 void payload_type_destroy(rtp_payload_type **p) {
 	if (*p)
@@ -5415,15 +5490,15 @@ static void rtp_payload_type_copy(rtp_payload_type *dst, const rtp_payload_type 
 	*dst = *src;
 
 	// make shallow copy of lists
-	g_queue_init(&dst->rtcp_fb);
-	g_queue_append(&dst->rtcp_fb, &src->rtcp_fb);
+	t_queue_init(&dst->rtcp_fb);
+	t_queue_append(&dst->rtcp_fb, &src->rtcp_fb);
 
 	// duplicate contents
 	codec_init_payload_type(dst, MT_UNKNOWN);
 }
 
 rtp_payload_type *rtp_payload_type_dup(const rtp_payload_type *pt) {
-	__auto_type pt_copy = memory_arena_alloc0(rtp_payload_type);
+	__auto_type pt_copy = memory_arena_alloc0_lw(rtp_payload_type);
 	rtp_payload_type_copy(pt_copy, pt);
 	return pt_copy;
 }
@@ -5476,8 +5551,10 @@ static int __codec_options_set1(call_t *call, rtp_payload_type *pt, const str *e
 	// match - apply options
 	if (pt_parsed->bitrate)
 		pt->bitrate = pt_parsed->bitrate;
-	if (!pt->codec_opts.len && pt_parsed->codec_opts.len)
-		pt->codec_opts = pt_parsed->codec_opts;
+	if (!pt->codec_opts.len && pt_parsed->codec_opts.len) {
+		memory_arena_free_lw(pt->codec_opts.s);
+		pt->codec_opts = memory_arena_str_cpy_lw(&pt_parsed->codec_opts);
+	}
 	payload_type_free(pt_parsed);
 	return 1;
 }
@@ -5988,7 +6065,7 @@ void __codec_store_populate(struct codec_store *dst, struct codec_store *src, st
 			pt->for_transcoding = orig_pt->for_transcoding;
 			pt->accepted = orig_pt->accepted;
 			pt->bitrate = orig_pt->bitrate;
-			pt->codec_opts = orig_pt->codec_opts;
+			pt->codec_opts = memory_arena_str_cpy_lw(&orig_pt->codec_opts);
 			if (pt->for_transcoding)
 				codec_touched(dst, pt);
 		}
@@ -6246,7 +6323,7 @@ int codec_store_accept_one(struct codec_store *cs, const str_q *accept, bool acc
 			rtp_payload_type *pt = l->data;
 			if (!accept_any) {
 				ensure_codec_def(pt, cs->media);
-				if (!codec_def_supported(pt->codec_def))
+				if (!codec_supported(pt))
 					continue;
 			}
 			accept_pt = pt;
@@ -6270,7 +6347,7 @@ int codec_store_accept_one(struct codec_store *cs, const str_q *accept, bool acc
 		}
 		ensure_codec_def(pt, cs->media);
 		if (accept_all) {
-			if (codec_def_supported(pt->codec_def)
+			if (codec_supported(pt)
 					|| (pt->codec_def && pt->codec_def->supplemental))
 			{
 				link = link->next;
@@ -6585,18 +6662,20 @@ out:
 void codec_store_synthesise_basic(struct codec_store *dst, const char *reason) {
 	if (!dst->codec_prefs.length) {
 		// no codecs given: add defaults
-		static const str PCMU_str = STR_CONST("PCMU");
-		static const str PCMA_str = STR_CONST("PCMA");
-		codec_store_add_raw_order(dst, codec_make_payload_type(&PCMU_str, MT_AUDIO));
-		codec_store_add_raw_order(dst, codec_make_payload_type(&PCMA_str, MT_AUDIO));
+		if (dst->media->type_id == MT_AUDIO) {
+			static const str PCMU_str = STR_CONST("PCMU");
+			static const str PCMA_str = STR_CONST("PCMA");
+			codec_store_add_raw_order(dst, codec_make_payload_type(&PCMU_str, MT_AUDIO));
+			codec_store_add_raw_order(dst, codec_make_payload_type(&PCMA_str, MT_AUDIO));
 
-		ilogs(codec, LOG_DEBUG, "Using default codecs PCMU and PCMA for %s", reason);
+			ilogs(codec, LOG_DEBUG, "Using default codecs PCMU and PCMA for %s", reason);
+		}
 	}
 	else {
 		// we already have a list of codecs - make sure they're all supported by us
 		for (__auto_type l = dst->codec_prefs.head; l;) {
 			rtp_payload_type *pt = l->data;
-			if (codec_def_supported(pt->codec_def)) {
+			if (codec_supported(pt)) {
 				l = l->next;
 				continue;
 			}

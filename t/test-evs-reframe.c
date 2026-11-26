@@ -180,7 +180,3 @@ int main(void) {
 	printf("all EVS re-frame tests passed\n");
 	return 0;
 }
-
-int get_local_log_level(unsigned int u) {
-	return -1;
-}

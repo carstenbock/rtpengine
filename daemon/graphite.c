@@ -172,8 +172,7 @@ GString *print_graphite_data(void) {
 	GPF("timeout_sess %" PRIu64, atomic64_get_na(&rtpe_stats_graphite_diff.timeout_sess));
 	GPF("reject_sess %" PRIu64, atomic64_get_na(&rtpe_stats_graphite_diff.rejected_sess));
 
-	for (__auto_type l = all_local_interfaces.head; l; l = l->next) {
-		struct local_intf *lif = l->data;
+	IQUEUE_FOREACH(&all_local_interfaces, lif) {
 		// only show first-order interface entries: socket families must match
 		if (lif->logical->preferred_family != lif->spec->local_address.addr.family)
 			continue;
@@ -290,9 +289,11 @@ static void graphite_loop_run(endpoint_t *graphite_ep, int64_t microseconds) {
 				return;
 			}
 			rc = socket_error(&graphite_sock);
-			if (rc < 0) ilog(LOG_ERROR,"getsockopt failure.");
-			if (rc != 0) {
-				ilog(LOG_ERROR,"Socket connect failed. fd: %i, Reason: %s\n",graphite_sock.fd, strerror(rc));
+			if (rc < 0)
+				ilog(LOG_ERROR,"getsockopt failure.");
+			else if (rc > 0) {
+				ilog(LOG_ERROR,"Socket connect failed. fd: %i, Reason: %s\n",
+						graphite_sock.fd, strerror(rc));
 				close_socket(&graphite_sock);
 				connection_state = STATE_DISCONNECTED;
 				return;

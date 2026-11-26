@@ -5,6 +5,7 @@
 	X(OP_PING,                  "ping",                  "ping",                  "Ping",       call_ping_ng) \
 	XA(OP_OFFER,                 "offer",                 "offer",                 "Offer",      call_offer_ng) \
 	X(OP_ANSWER,                "answer",                "answer",                "Answer",     call_answer_ng) \
+	X(OP_ROLLBACK,              "rollback",              "rollback",              "Rollback",   call_rollback_ng) \
 	X(OP_DELETE,                "delete",                "delete",                "Delete",     call_delete_ng) \
 	X(OP_QUERY,                 "query",                 "query",                 "Query",      call_query_ng) \
 	X(OP_LIST,                  "list",                  "list",                  "List",       call_list_ng) \
@@ -52,6 +53,7 @@ enum ng_opmode {
 #include "socket.h"
 #include "str.h"
 #include "tcp_listener.h"
+#include "arena.h"
 #include "bencode.h"
 #include "types.h"
 #include "cli.h"
@@ -76,7 +78,7 @@ struct control_ng {
 
 struct ng_buffer {
 	struct obj obj;
-	bencode_buffer_t buffer;
+	arena_t buffer;
 	struct obj *ref;
 	JsonParser *json;
 	char *sdp_out;
@@ -107,7 +109,7 @@ typedef union {
 
 
 struct ng_parser {
-	void (*init)(ng_parser_ctx_t *, bencode_buffer_t *);
+	void (*init)(ng_parser_ctx_t *, arena_t *);
 	str (*collapse)(ng_parser_ctx_t *, parser_arg, void **);
 	const char *(*dict_iter)(const ng_parser_t *, parser_arg,
 		const char *(*callback)(const ng_parser_t *, str *, parser_arg, helper_arg),
@@ -150,7 +152,7 @@ struct ng_parser {
 };
 struct ng_parser_ctx {
 	const ng_parser_t *parser;
-	bencode_buffer_t *buffer;
+	arena_t *buffer;
 };
 struct ng_command_ctx {
 	ng_parser_ctx_t parser_ctx;
@@ -175,10 +177,19 @@ struct control_ng *control_ng_tcp_new(const endpoint_t *);
 void notify_ng_tcp_clients(str *);
 void control_ng_init(void);
 void control_ng_cleanup(void);
-int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const sockaddr_t *local,
-		void (*cb)(str *, str *, const endpoint_t *, const sockaddr_t *, void *), void *p1, struct obj *);
-int control_ng_process_plain(str *buf, const endpoint_t *sin, char *addr, const sockaddr_t *local,
-		void (*cb)(str *, str *, const endpoint_t *, const sockaddr_t *, void *), void *p1, struct obj *);
+
+typedef union {
+	socket_t *s;
+	struct websocket_conn *wc;
+} ng_cb_arg __attribute__ ((__transparent_union__));
+
+int control_ng_process(str *buf, const endpoint_t *sin, char *addr, const endpoint_t *local,
+		void (*cb)(str *, str *, const endpoint_t *, const endpoint_t *, ng_cb_arg),
+		ng_cb_arg, struct obj *);
+int control_ng_process_plain(str *buf, const endpoint_t *sin, char *addr, const endpoint_t *local,
+		void (*cb)(str *, str *, const endpoint_t *, const endpoint_t *, ng_cb_arg),
+		ng_cb_arg, struct obj *);
+
 void init_ng_tracing(void);
 
 ng_buffer *ng_buffer_new(struct obj *ref);

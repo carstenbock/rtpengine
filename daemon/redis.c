@@ -21,6 +21,7 @@
 #include "compat.h"
 #include "helpers.h"
 #include "call.h"
+#include "ice.h"
 #include "log_d.h"
 #include "str.h"
 #include "crypto.h"
@@ -32,14 +33,25 @@
 #include "main.h"
 #include "codec.h"
 #include "sdp.h"
+#include "statistics.h"
+#include "redis_sentinel.h"
+
+#ifdef HAVE_HIREDIS_SSL
+#include <hiredis/hiredis_ssl.h>
+#include <openssl/ssl.h>
+#include <openssl/err.h>
+#include <openssl/x509v3.h>
+#endif
+
+#define REDIS_CONNECT_ROLE	-2	/* redis_connect(): the server has the wrong role */
 
 typedef union {
 	GQueue *q;
 	stream_fd_q *sfds_q;
 	medias_arr *ma;
 	sfd_intf_list_q *siq;
-	packet_stream_q *psq;
-	endpoint_map_q *emq;
+	streams_in_media_q *psq;
+	endpoints_in_media_q *emq;
 } callback_arg_t __attribute__ ((__transparent_union__));
 
 
@@ -93,8 +105,6 @@ static int redisCommandNR(redisContext *r, const char *fmt, ...)
 
 #define REDIS_FMT(x) (int) (x)->len, (x)->str
 
-#define rlog(l, x...) ilog(l | LOG_FLAG_RESTORE, x)
-
 
 
 // To protect against a restore race condition: Keyspace notifications are set up
@@ -119,6 +129,13 @@ static int redis_connect(struct redis *r, int wait, bool resolve);
 static int json_build_ssrc(struct call_media *, parser_arg arg);
 
 static void redis_do_delete(call_t *c, struct redis *r);
+static void redis_repair_mark(call_t *c);
+static void redis_repair_mark_del(const str *callid, int db, call_t *c);
+static bool redis_repair_enabled(void);
+static void redis_repair_done(call_t *c);
+static void redis_lock_waiters_add(struct redis *r, int n);
+static void redis_resync_note_replid(struct redis *r, const char *info);
+static void redis_resync_note_del(const str *callid, int db);
 
 
 // mutually exclusive multi-A multi-B lock
@@ -218,19 +235,76 @@ static int redis_check_type(struct redis *r, char *key, char *suffix, char *type
 
 
 /* called with r->lock held */
-static void redis_consume(struct redis *r) {
+static void redis_write_result(struct redis *r, const redisReply *rp) {
+	if (rp->type == REDIS_REPLY_ERROR) {
+		RTPE_STATS_INC(redis_write_errors);
+		r->write_errors++;
+		r->writes_refused = true;
+	}
+	else if (!r->writes_refused)
+		return;
+
+	// every write ends up here: at most one line a second
+	if (r->write_errors_log_us && rtpe_now - r->write_errors_log_us < 1000000LL)
+		return;
+	r->write_errors_log_us = rtpe_now;
+
+	if (rp->type == REDIS_REPLY_ERROR)
+		rlog(LOG_ERR, "Redis %s refused a write: %s (%u refused since the last report)",
+				endpoint_print_buf(&r->endpoint), rp->str, r->write_errors);
+	else {
+		rlog(LOG_NOTICE, "Redis %s accepts writes again (%u refused since the last report)",
+				endpoint_print_buf(&r->endpoint), r->write_errors);
+		r->writes_refused = false;
+	}
+	r->write_errors = 0;
+}
+
+/* an error reply that says the server is not, or no longer, a usable master */
+static bool redis_is_role_error(const redisReply *rp) {
+	if (rp->type != REDIS_REPLY_ERROR)
+		return false;
+	return !strncmp(rp->str, "READONLY", 8) || !strncmp(rp->str, "MASTERDOWN", 10);
+}
+
+/* called with r->lock held
+ * Returns -1 if the replies could not be read (the context is then unusable),
+ * or after a role error on a connection that requires a master, so that the
+ * caller drops it and the reconnect checks the role; 1 if a reply was an
+ * error (the write was refused); 0 if all succeeded. Other error replies keep
+ * the connection: a reconnect would get the same answer. */
+static int redis_consume(struct redis *r) {
 	redisReply *rp;
+	bool role_error = false, refused = false;
 
 	if (!r->ctx) {
 		ilog(LOG_ERROR, "Unable to consume pipelined replies. No redis context");
 		r->pipeline = 0;
-		return;
+		return -1;
 	}
 	while (r->pipeline) {
-		if (redisGetReply(r->ctx, (void **) &rp) == REDIS_OK)
-			freeReplyObject(rp);
+		if (redisGetReply(r->ctx, (void **) &rp) != REDIS_OK) {
+			r->pipeline = 0;
+			return -1;
+		}
 		r->pipeline--;
+		redis_write_result(r, rp);
+		if (rp->type == REDIS_REPLY_ERROR)
+			refused = true;
+		if (redis_is_role_error(rp))
+			role_error = true;
+		else if (r->sentinel && rp->type == REDIS_REPLY_ERROR && !strncmp(rp->str, "NOREPLICAS", 10))
+			redis_sentinel_wake(r->sentinel, true);	// the master may have been replaced
+		freeReplyObject(rp);
 	}
+	if (role_error && r->sentinel)
+		redis_sentinel_wake(r->sentinel, false);
+	if (role_error && r->role == MASTER_REDIS_ROLE) {
+		rlog(LOG_WARN, "Redis %s is not a master: dropping the connection",
+				endpoint_print_buf(&r->endpoint));
+		return -1;
+	}
+	return refused ? 1 : 0;
 }
 
 int redis_set_timeout(struct redis* r, int64_t timeout) {
@@ -241,15 +315,63 @@ int redis_set_timeout(struct redis* r, int64_t timeout) {
 	tv_cmd = timeval_from_us(timeout);
 	if (redisSetTimeout(r->ctx, tv_cmd))
 		return -1;
-	ilog(LOG_INFO, "Setting timeout for Redis commands to %" PRId64 " milliseconds", timeout);
+	ilog(LOG_INFO, "Setting timeout for Redis commands to %" PRId64 " milliseconds", timeout / 1000);
 	return 0;
+}
+
+/* from the CLI; a connection that is being made, or none, is left alone:
+ * the next attempt reads the new value */
+int redis_set_cmd_timeout(struct redis *r, int64_t timeout) {
+	LOCK(&r->lock);
+	if (r->reconnecting || !r->ctx)
+		return 0;
+	return redis_set_timeout(r, timeout);
+}
+
+/* called with r->lock held
+ * With Sentinel, takes the master that the Sentinel thread published, if it
+ * is a new one, and drops the connection to the old one: true if so. Not
+ * while a reconnect is under way: the next check follows. */
+static bool redis_sentinel_follow(struct redis *r) {
+	if (!r->sentinel || r->reconnecting || redis_sentinel_gen(r->sentinel) == r->gen)
+		return false;
+
+	endpoint_t ep;
+	uint64_t gen = redis_sentinel_get(r->sentinel, &ep);
+	bool moved = !r->gen || !endpoint_eq(&ep, &r->endpoint);
+	r->gen = gen;
+	if (!moved)
+		return false;
+
+	rlog(LOG_NOTICE, "Redis: following the master of '%s' from %s to %s",
+			redis_sentinel_master_name(r->sentinel),
+			r->ctx ? endpoint_print_buf(&r->endpoint) : "none", endpoint_print_buf(&ep));
+	r->endpoint = ep;
+	sockaddr_print(&ep.address, r->host, sizeof(r->host));
+	// try the new master at once, whatever happened with the old one
+	r->restore_tick_us = 0;
+	r->consecutive_errors = 0;
+	if (r->ctx)
+		redisFree(r->ctx);
+	r->ctx = NULL;
+	r->state = REDIS_STATE_DISCONNECTED;
+	return true;
 }
 
 int redis_reconnect(struct redis* r) {
 	int rval;
 	LOCK(&r->lock);
 
-	rval = redis_connect(r, 1, r->update_resolve);
+	// the context belongs to the thread that is reconnecting
+	if (r->reconnecting) {
+		rlog(LOG_WARN, "Redis %s: a reconnect is already in progress", endpoint_print_buf(&r->endpoint));
+		return -1;
+	}
+	redis_sentinel_follow(r);
+	if (r->sentinel && !r->gen)
+		return -1;
+
+	rval = redis_connect(r, 0, r->update_resolve);
 	if (rval)
 		r->state = REDIS_STATE_DISCONNECTED;
 	return rval;
@@ -279,14 +401,136 @@ void redis_set_keepalive(int fd) {
 	}
 }
 
+#ifdef HAVE_HIREDIS_SSL
+static SSL_CTX *redis_ssl_ctx;
+#endif
 
-/* called with r->lock held if necessary */
+/* with --redis-cafile or --redis-capath */
+int redis_tls_init(void) {
+#ifdef HAVE_HIREDIS_SSL
+	if (!rtpe_config.redis_cafile && !rtpe_config.redis_capath)
+		return 0;
+
+	const char *err = "cannot create the TLS context";
+	redis_ssl_ctx = SSL_CTX_new(TLS_client_method());
+	if (!redis_ssl_ctx)
+		goto err;
+	SSL_CTX_set_min_proto_version(redis_ssl_ctx, TLS1_2_VERSION);
+	SSL_CTX_set_verify(redis_ssl_ctx, SSL_VERIFY_PEER, NULL);
+	err = "cannot load the CA file or path";
+	if (!SSL_CTX_load_verify_locations(redis_ssl_ctx, rtpe_config.redis_cafile,
+				rtpe_config.redis_capath))
+		goto err;
+	if (rtpe_config.redis_certfile) {
+		err = "cannot load the client certificate or key";
+		if (!SSL_CTX_use_certificate_chain_file(redis_ssl_ctx, rtpe_config.redis_certfile)
+				|| !SSL_CTX_use_PrivateKey_file(redis_ssl_ctx, rtpe_config.redis_keyfile,
+					SSL_FILETYPE_PEM)
+				|| !SSL_CTX_check_private_key(redis_ssl_ctx))
+			goto err;
+	}
+	ilog(LOG_INFO, "Using TLS for Redis");
+	return 0;
+
+err:
+	ilog(LOG_ERR, "Redis TLS: %s: %s", err, ERR_reason_error_string(ERR_peek_last_error()) ? : "?");
+	redis_tls_free();
+	return -1;
+#else
+	return 0;
+#endif
+}
+
+void redis_tls_free(void) {
+#ifdef HAVE_HIREDIS_SSL
+	if (redis_ssl_ctx)
+		SSL_CTX_free(redis_ssl_ctx);
+	redis_ssl_ctx = NULL;
+#endif
+}
+
+/* TLS on a new connection, if configured. The certificate must match "name",
+ * as an IP address or a host name (subjectAltName only): released hiredis
+ * (1.2.0) only checks the chain. "timeout_us" bounds the handshake on a
+ * blocking connection that has no command timeout. "sslp", if given, gets the
+ * SSL of an async connection, whose handshake ends later. */
+int redis_tls_start(redisContext *c, const char *name, int64_t timeout_us, struct ssl_st **sslp) {
+#ifdef HAVE_HIREDIS_SSL
+	if (!redis_ssl_ctx)
+		return 0;
+	SSL *ssl = SSL_new(redis_ssl_ctx);
+	if (!ssl)
+		return -1;
+	X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+	// no SNI for an IP address (RFC 6066)
+	if (!X509_VERIFY_PARAM_set1_ip_asc(param, name)) {
+		X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS
+				| X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
+		if (!X509_VERIFY_PARAM_set1_host(param, name, 0) || !SSL_set_tlsext_host_name(ssl, name)) {
+			SSL_free(ssl);
+			return -1;
+		}
+	}
+
+	if (timeout_us)
+		redisSetTimeout(c, timeval_from_us(timeout_us));
+	int ret = redisInitiateSSL(c, ssl);
+	if (timeout_us)
+		redisSetTimeout(c, (struct timeval) {0});
+	if (ret == REDIS_OK) {
+		// hiredis frees ssl with the context
+		if (sslp)
+			*sslp = ssl;
+		return 0;
+	}
+
+	// hiredis has no setter for errstr, which the callers log; its own text
+	// has no reason for a refused certificate or a timeout
+	long v = SSL_get_verify_result(ssl);
+	if (v != X509_V_OK)
+		snprintf(c->errstr, sizeof(c->errstr), "TLS: certificate of %s not accepted: %s",
+				name, X509_verify_cert_error_string(v));
+	else if (SSL_want_read(ssl) || SSL_want_write(ssl))
+		snprintf(c->errstr, sizeof(c->errstr), "TLS: handshake with %s timed out", name);
+	SSL_free(ssl);
+	return -1;
+#else
+	return 0;
+#endif
+}
+
+/* the name that the server's certificate must match: --redis-tls-server-name,
+ * the host as configured, or the address that Sentinel gave */
+static const char *redis_tls_name(const struct redis *r) {
+	if (rtpe_config.redis_tls_server_name)
+		return rtpe_config.redis_tls_server_name;
+	return (!r->sentinel && r->hostname) ? r->hostname : r->host;
+}
+
+/* the reason why the certificate of an async connection was refused, if it
+ * was: hiredis only reports an I/O error then */
+static const char *redis_async_tls_error(const struct redis *r, const redisAsyncContext *ac) {
+#ifdef HAVE_HIREDIS_SSL
+	if (r && r->async_ctx == ac && r->async_ssl) {
+		long v = SSL_get_verify_result(r->async_ssl);
+		if (v != X509_V_OK)
+			return X509_verify_cert_error_string(v);
+	}
+#endif
+	return NULL;
+}
+
+
+/* called with r->lock held, or with r->reconnecting set, or single thread
+ * Returns 0 when connected, REDIS_CONNECT_ROLE if the server never had the
+ * wanted role, or -1 on any other failure. */
 static int redis_connect(struct redis *r, int wait, bool resolve) {
 	struct timeval tv;
 	redisReply *rp;
 	char *s;
 	int64_t cmd_timeout, connect_timeout;
 	sockaddr_t a;
+	int ret = -1;
 
 	if (r->ctx)
 		redisFree(r->ctx);
@@ -321,6 +565,10 @@ static int redis_connect(struct redis *r, int wait, bool resolve) {
 	if (redis_set_timeout(r, cmd_timeout))
 		goto err2;
 
+	// with no command timeout, the connect timeout bounds the handshake
+	if (redis_tls_start(r->ctx, redis_tls_name(r), cmd_timeout ? 0 : connect_timeout, NULL))
+		goto err2;
+
 	if (r->auth) {
 		if (redisCommandNR(r->ctx, "AUTH %s", r->auth))
 			goto err2;
@@ -345,24 +593,24 @@ static int redis_connect(struct redis *r, int wait, bool resolve) {
 			goto err3;
 		}
 
-		if (!memcmp(s, "role:master", 11) || !memcmp(s, "role:active-replica", 19)) {
+		if (!strncmp(s, "role:master", 11) || !strncmp(s, "role:active-replica", 19)) {
 			if (r->role == MASTER_REDIS_ROLE || r->role == ANY_REDIS_ROLE) {
 				ilog(LOG_INFO, "Connected to Redis %s in master mode", 
 					endpoint_print_buf(&r->endpoint));
 				goto done;
 			} else if (r->role == SLAVE_REDIS_ROLE) {
-				ilog(LOG_INFO, "Connected to Redis %s in master mode, but wanted mode is slave; retrying...",
-					endpoint_print_buf(&r->endpoint));
+				ilog(LOG_INFO, "Connected to Redis %s in master mode, but wanted mode is slave%s",
+					endpoint_print_buf(&r->endpoint), wait >= 0 ? "; retrying..." : "");
 				goto next;
 			}
-		} else if (!memcmp(s, "role:slave", 10)) {
+		} else if (!strncmp(s, "role:slave", 10)) {
 			if (r->role == SLAVE_REDIS_ROLE || r->role == ANY_REDIS_ROLE) {
 				ilog(LOG_INFO, "Connected to Redis %s in slave mode",
 					endpoint_print_buf(&r->endpoint));
 				goto done;
 			} else if (r->role == MASTER_REDIS_ROLE) {
-				ilog(LOG_INFO, "Connected to Redis %s in slave mode, but wanted mode is master; retrying...",
-					endpoint_print_buf(&r->endpoint));
+				ilog(LOG_INFO, "Connected to Redis %s in slave mode, but wanted mode is master%s",
+					endpoint_print_buf(&r->endpoint), wait >= 0 ? "; retrying..." : "");
 				goto next;
 			}
 		} else {
@@ -371,12 +619,15 @@ static int redis_connect(struct redis *r, int wait, bool resolve) {
 
 next:
 		freeReplyObject(rp);
-		usleep(1000000);
+		if (wait >= 0)
+			usleep(1000000);
 	}
 
+	ret = REDIS_CONNECT_ROLE;
 	goto err2;
 
 done:
+	redis_resync_note_replid(r, rp->str);
 	freeReplyObject(rp);
 	redis_check_type(r, "calls", NULL, "set");
 	return 0;
@@ -394,7 +645,7 @@ err2:
 err:
 	rlog(LOG_ERR, "Failed to connect to Redis %s",
 		endpoint_print_buf(&r->endpoint));
-	return -1;
+	return ret;
 }
 
 
@@ -546,8 +797,19 @@ void redis_delete_async_context_disconnect(const redisAsyncContext *redis_delete
 }
 
 void redis_notify_async_context_disconnect(const redisAsyncContext *redis_notify_async_context, int status) {
+	// forget the context, and let event_base_dispatch() return (the timer
+	// must not keep it running), so that redis_notify_loop() subscribes again
+	struct redis *r = rtpe_redis_notify;
+	const char *tls_err = redis_async_tls_error(r, redis_notify_async_context);
+	if (r && r->notify_timer)
+		event_del(r->notify_timer);
+	if (r && r->async_ctx == redis_notify_async_context)
+		r->async_ctx = NULL;
 	if (status == REDIS_ERR) {
-		if (redis_notify_async_context->errstr) {
+		if (tls_err) {
+			rlog(LOG_ERROR, "redis_notify_async_context_disconnect: TLS: certificate of %s not "
+					"accepted: %s", redis_tls_name(r), tls_err);
+		} else if (redis_notify_async_context->errstr) {
 			rlog(LOG_ERROR, "redis_notify_async_context_disconnect error %d on context free: %s",
 				redis_notify_async_context->err, redis_notify_async_context->errstr);
 		} else {
@@ -559,6 +821,12 @@ void redis_notify_async_context_disconnect(const redisAsyncContext *redis_notify
 	} else {
 		rlog(LOG_ERROR, "redis_notify_async_context_disconnect invalid status code %d", status);
 	}
+}
+
+// hiredis frees a context that fails to connect without the disconnect callback
+static void redis_notify_async_context_connect(const redisAsyncContext *ac, int status) {
+	if (status != REDIS_OK)
+		redis_notify_async_context_disconnect(ac, status);
 }
 
 // connect_cb = connect callback, disconnect_cb = disconnect callback
@@ -585,6 +853,13 @@ int redis_async_context_alloc(struct redis *r, void *connect_cb, void *disconnec
 
 	redis_set_keepalive(r->async_ctx->c.fd);
 
+	if (redis_tls_start(&r->async_ctx->c, redis_tls_name(r), 0, &r->async_ssl)) {
+		rlog(LOG_ERROR, "redis_async_context_alloc: %s", r->async_ctx->errstr);
+		redisAsyncFree(r->async_ctx);
+		r->async_ctx = NULL;
+		return -1;
+	}
+
 	// callbacks async context
 	if (redisAsyncSetConnectCallback(r->async_ctx, connect_cb) != REDIS_OK) {
 		rlog(LOG_ERROR, "redis_async_context_alloc: can't set connect callback");
@@ -607,6 +882,7 @@ int redis_async_event_base_action(struct redis *r, enum event_base_action action
 		rlog(LOG_ERR, "redis_async_event_base_action: NULL r");
 		return -1;
 	} else {
+		LOCK(&r->lock);	// (Sentinel moves the endpoint)
 		rlog(LOG_DEBUG, "redis_async_event_base_action: Use Redis %s", endpoint_print_buf(&r->endpoint));
 	}
 
@@ -757,8 +1033,35 @@ static int redis_delete_async(struct redis *r) {
 	return 0;
 }
 
+/* With Sentinel, once a second: on a new master, close the subscription, so
+ * that event_base_dispatch() returns and redis_notify_loop() subscribes again.
+ * The timer is one-shot, re-armed only while nothing has changed: it never
+ * keeps the event loop running by itself. */
+static void redis_notify_follow(evutil_socket_t fd, short what, void *p) {
+	struct redis *r = p;
+	struct timeval tv = timeval_from_us(1000000);
+
+	if (redis_sentinel_gen(r->sentinel) == r->notify_gen) {
+		evtimer_add(r->notify_timer, &tv);
+		return;
+	}
+
+	rlog(LOG_NOTICE, "Redis: the master of '%s' has changed: subscribing again; keyspace "
+			"notifications between the change and the new subscription are missed",
+			redis_sentinel_master_name(r->sentinel));
+	// forget the context first: one still connecting may be freed at once,
+	// with no callback; without a context, leave the loop
+	redisAsyncContext *ac = r->async_ctx;
+	r->async_ctx = NULL;
+	if (ac)
+		redisAsyncDisconnect(ac);
+	else
+		event_base_loopbreak(r->async_ev);
+}
+
 static int redis_notify(struct redis *r) {
 	GList *l;
+	int ret = 0;
 
 	if (!r) {
 		rlog(LOG_ERROR, "redis_notify database is NULL on redis_notify()");
@@ -806,13 +1109,41 @@ static int redis_notify(struct redis *r) {
 	}
 	rwlock_unlock_r(&rtpe_config.keyspaces_lock);
 
+	if (r->sentinel) {
+		struct timeval tv = timeval_from_us(1000000);
+		r->notify_timer = evtimer_new(r->async_ev, redis_notify_follow, r);
+		if (r->notify_timer)
+			evtimer_add(r->notify_timer, &tv);
+	}
+
 	// dispatch event base => thread blocks here
 	if (event_base_dispatch(r->async_ev) < 0) {
 		rlog(LOG_ERROR, "Fail event_base_dispatch()");
-		return -1;
+		ret = -1;
 	}
 
-	return 0;
+	if (r->notify_timer) {
+		event_free(r->notify_timer);
+		r->notify_timer = NULL;
+	}
+
+	return ret;
+}
+
+/* the subscription's context, with the generation of the master it is for */
+static int redis_notify_context_alloc(struct redis *r) {
+	LOCK(&r->lock);
+	redis_sentinel_follow(r);
+	r->notify_gen = r->gen;
+	return redis_async_context_alloc(r, redis_notify_async_context_connect,
+			redis_notify_async_context_disconnect);
+}
+
+/* redis_check_conn() needs the lock: the CLI uses the same connection, and
+ * a reconnect releases the lock while it is made */
+static int redis_check_conn_locked(struct redis *r) {
+	LOCK(&r->lock);
+	return redis_check_conn(r);
 }
 
 void redis_delete_async_loop(void *d) {
@@ -864,8 +1195,12 @@ void redis_notify_loop(void *d) {
 		return ;
 	}
 
+	// with Sentinel and no master known yet, the loop below subscribes once
+	// there is one
+	bool now = !r->sentinel || r->gen;
+
 	// alloc redis async context 
-	if (redis_async_context_alloc(r, NULL, redis_notify_async_context_disconnect) < 0) {
+	if (now && redis_notify_context_alloc(r) < 0) {
 		return ;
 	}
 
@@ -875,7 +1210,7 @@ void redis_notify_loop(void *d) {
 	}
 
 	// initial redis_notify
-	if (redis_check_conn(r) == REDIS_STATE_CONNECTED) {
+	if (now && redis_check_conn_locked(r) == REDIS_STATE_CONNECTED) {
 		redis_notify_return = redis_notify(r);
 	}
 
@@ -889,10 +1224,10 @@ void redis_notify_loop(void *d) {
 
 		next_run = rtpe_now + microseconds;
 
-		if (redis_check_conn(r) == REDIS_STATE_CONNECTED || redis_notify_return < 0) {
+		if (redis_check_conn_locked(r) == REDIS_STATE_CONNECTED || redis_notify_return < 0) {
 			r->async_ctx = NULL;
 			// alloc new redis async context upon redis breakdown
-			if (redis_async_context_alloc(r, NULL, redis_notify_async_context_disconnect) < 0) {
+			if (redis_notify_context_alloc(r) < 0) {
 				continue;
 			}
 
@@ -906,13 +1241,15 @@ void redis_notify_loop(void *d) {
 		redis_notify_subscribe_action(r, UNSUBSCRIBE_ALL, 0);
 
 		// free async context
-		redisAsyncDisconnect(r->async_ctx);
+		if (r->async_ctx)
+			redisAsyncDisconnect(r->async_ctx);
 		r->async_ctx = NULL;
 	}
 }
 
 struct redis *redis_new(const endpoint_t *ep, int db, const char *hostname, const char *auth,
-		enum redis_role role, int no_redis_required, bool update_resolve) {
+		enum redis_role role, int no_redis_required, bool update_resolve,
+		struct redis_sentinel *sentinel) {
 	struct redis *r;
 	r = g_new0(struct redis, 1);
 
@@ -927,7 +1264,23 @@ struct redis *redis_new(const endpoint_t *ep, int db, const char *hostname, cons
 	r->restore_tick_us = 0;
 	r->consecutive_errors = 0;
 	r->update_resolve = update_resolve;
+	r->sentinel = sentinel;
 	mutex_init(&r->lock);
+	cond_init(&r->reconnect_cond);
+	cond_init(&r->lock_waiters_cond);
+
+	if (sentinel) {
+		r->gen = redis_sentinel_get(sentinel, &r->endpoint);
+		sockaddr_print(&r->endpoint.address, r->host, sizeof(r->host));
+		if (!r->gen) {
+			if (r->no_redis_required) {
+				rlog(LOG_WARN, "Starting with no master of '%s' known from Redis Sentinel !",
+						redis_sentinel_master_name(sentinel));
+				return r;
+			}
+			goto err;
+		}
+	}
 
 	if (redis_connect(r, 10, false)) {
 		if (r->no_redis_required) {
@@ -957,7 +1310,8 @@ struct redis *redis_dup(const struct redis *r, int db) {
 				r->auth,
 				r->role,
 				r->no_redis_required,
-				r->update_resolve);
+				r->update_resolve,
+				r->sentinel);
 }
 
 void redis_close(struct redis *r) {
@@ -991,18 +1345,53 @@ static void redis_count_err_and_disable(struct redis *r)
 	}
 }
 
-/* must be called with r->lock held */
+/* must be called with r->lock held, which it releases while it reconnects */
 static int redis_check_conn(struct redis *r) {
 	rtpe_now = now_us(); // XXX this needed here?
 
-	if ((r->state == REDIS_STATE_DISCONNECTED) && r->restore_tick_us > rtpe_now) {
-		ilog(LOG_WARNING, "Redis server '%s' is disabled. Don't try RE-Establishing for %" PRId64 " more seconds",
-				r->hostname, (r->restore_tick_us - rtpe_now) / 1000000);
+	// another thread is reconnecting: wait for it as long as a quick
+	// attempt takes (--redis-reconnect-slow), then skip this operation
+	if (r->reconnecting) {
+		int64_t until = rtpe_now + rtpe_config.redis_reconnect_slow * 1000LL;
+		r->released++;
+		while (r->reconnecting && now_us() < until)
+			cond_timedwait(&r->reconnect_cond, &r->lock, until);
+		if (r->reconnecting) {
+			r->skipped++;
+			return REDIS_STATE_DISCONNECTED;
+		}
+		rtpe_now = now_us();
+	}
+
+	bool moved = redis_sentinel_follow(r);
+	if (r->sentinel && !r->gen) {
+		// no master known yet
+		r->skipped++;
+		if (!r->skipped_logged)
+			rlog(LOG_WARNING, "No master of '%s' known from Redis Sentinel yet",
+					redis_sentinel_master_name(r->sentinel));
+		r->skipped_logged = true;
+		redis_sentinel_wake(r->sentinel, false);
 		return REDIS_STATE_DISCONNECTED;
 	}
 
-	if (r->state == REDIS_STATE_DISCONNECTED)
-		ilog(LOG_INFO, "RE-Establishing connection for Redis server '%s'", r->hostname);
+	if ((r->state == REDIS_STATE_DISCONNECTED) && r->restore_tick_us > rtpe_now) {
+		// every Redis operation ends up here: say it once
+		r->skipped++;
+		if (!r->skipped_logged)
+			ilog(LOG_WARNING, "Redis server %s is disabled. Don't try RE-Establishing for %" PRId64 " more ms",
+					endpoint_print_buf(&r->endpoint), (r->restore_tick_us - rtpe_now) / 1000);
+		r->skipped_logged = true;
+		return REDIS_STATE_DISCONNECTED;
+	}
+
+	if (r->state == REDIS_STATE_DISCONNECTED) {
+		if (!moved)
+			ilog(LOG_INFO, "RE-Establishing connection for Redis server %s (%u operations skipped)",
+					endpoint_print_buf(&r->endpoint), r->skipped);
+		r->skipped = 0;
+		r->skipped_logged = false;
+	}
 
 	// try redis connection
 	if (r->ctx && redisCommandNR(r->ctx, "PING") == 0) {
@@ -1018,14 +1407,37 @@ static int redis_check_conn(struct redis *r) {
 	// redis is disconnected
 	if (r->state == REDIS_STATE_CONNECTED) {
 		rlog(LOG_ERR, "Lost connection to Redis '%s'",
-			r->hostname);
+			r->hostname ? : r->host);
 		r->state = REDIS_STATE_DISCONNECTED;
 	}
 
-	// try redis reconnect => will free current r->ctx
-	if (redis_connect(r, 1, r->update_resolve)) {
+	// try redis reconnect => will free current r->ctx. One attempt, made
+	// without the lock: the others wait for it briefly, then skip (above);
+	// until the flag is cleared, only this thread uses r->ctx.
+	int64_t start = now_us();
+	r->reconnecting = true;
+	r->released++;
+	mutex_unlock(&r->lock);
+	int ret = redis_connect(r, 0, r->update_resolve);
+	mutex_lock(&r->lock);
+	r->reconnecting = false;
+	cond_broadcast(&r->reconnect_cond);
+	if (ret) {
 		// redis is disconnected
 		redis_count_err_and_disable(r);
+		if (r->sentinel && ret == REDIS_CONNECT_ROLE)
+			redis_sentinel_wake(r->sentinel, false);
+		// After the wrong role, or a slow failure (a timeout), pause (one
+		// second by default): a failover takes longer than that, so the
+		// next attempt would fail the same way. A quick failure
+		// (connection refused) is retried at once, as before.
+		int64_t now = now_us();
+		int64_t pause_us = rtpe_config.redis_reconnect_pause * 1000LL;
+		if (ret == REDIS_CONNECT_ROLE || now - start >= rtpe_config.redis_reconnect_slow * 1000LL) {
+			if (r->restore_tick_us < now + pause_us)
+				r->restore_tick_us = now + pause_us;
+			r->skipped_logged = false;
+		}
 		return REDIS_STATE_DISCONNECTED;
 	}
 
@@ -1043,9 +1455,9 @@ static int redis_check_conn(struct redis *r) {
 }
 
 /* called with r->lock held and c->master_lock held */
-static void redis_delete_call_json(call_t *c, struct redis *r) {
+static int redis_delete_call_json(call_t *c, struct redis *r) {
 	redis_pipe(r, "DEL "PB"", PBSTR(&c->callid));
-	redis_consume(r);
+	return redis_consume(r);
 }
 
 static void redis_delete_async_call_json(call_t *c, struct redis *r) {
@@ -1080,6 +1492,14 @@ static const char *json_get_hash_iter(const ng_parser_t *parser, str *key, parse
 	return NULL;
 }
 
+int redis_hash_from_parser(struct redis_hash *out, const ng_parser_t *parser, parser_arg dict) {
+	out->ht = g_hash_table_new_full(g_str_hash, g_str_equal, free, free);
+	if (!out->ht)
+		return -1;
+	parser->dict_iter(parser, dict, json_get_hash_iter, out->ht);
+	return 0;
+}
+
 static int json_get_hash(struct redis_hash *out,
 		const char *key, unsigned int id, parser_arg root)
 {
@@ -1103,16 +1523,10 @@ static int json_get_hash(struct redis_hash *out,
 		return -1;
 	}
 
-	out->ht = g_hash_table_new_full(g_str_hash, g_str_equal, free, free);
-	if (!out->ht)
-		return -1;
-
-	redis_parser->dict_iter(redis_parser, dict, json_get_hash_iter, out->ht);
-
-	return 0;
+	return redis_hash_from_parser(out, redis_parser, dict);
 }
 
-static void json_destroy_hash(struct redis_hash *rh) {
+void redis_hash_destroy(struct redis_hash *rh) {
         g_hash_table_destroy(rh->ht);
 }
 
@@ -1120,7 +1534,7 @@ static void json_destroy_list(struct redis_list *rl) {
         unsigned int i;
 
         for (i = 0; i < rl->len; i++) {
-                json_destroy_hash(&rl->rh[i]);
+                redis_hash_destroy(&rl->rh[i]);
         }
         free(rl->rh);
         free(rl->ptrs);
@@ -1256,6 +1670,8 @@ static int redis_hash_get_endpoint(struct endpoint *out, const struct redis_hash
 
 	return 0;
 }
+define_get_type_format(endpoint, struct endpoint);
+
 static int redis_hash_get_stats(struct stream_stats *out, const struct redis_hash *h, const char *k) {
 	if (redis_hash_get_a64_f(&out->packets, h, "%s-packets", k))
 		return -1;
@@ -1315,16 +1731,28 @@ static int json_build_list_cb(callback_arg_t q, call_t *c, const char *key,
 	return 0;
 }
 
-static int rbl_cb_simple(str *s, callback_arg_t qp, struct redis_list *list, void *ptr) {
-	GQueue *q = qp.q;
+static int rbl_cb_simple(str *s, GQueue *q, struct redis_list *list, void *ptr) {
 	int j;
 	j = str_to_i(s, 0);
 	g_queue_push_tail(q, redis_list_get_idx_ptr(list, (unsigned) j));
 	return 0;
 }
 
-static int rbpa_cb_simple(str *s, callback_arg_t pap, struct redis_list *list, void *ptr) {
-	medias_arr *pa = pap.ma;
+static int rbl_cb_ps_list(str *s, streams_in_media_q *q, struct redis_list *list, void *ptr) {
+	int j;
+	j = str_to_i(s, 0);
+	i_queue_push_tail(q, redis_list_get_idx_ptr(list, (unsigned) j));
+	return 0;
+}
+
+static int rbl_cb_em_list(str *s, endpoints_in_media_q *q, struct redis_list *list, void *ptr) {
+	int j;
+	j = str_to_i(s, 0);
+	i_queue_push_tail(q, redis_list_get_idx_ptr(list, (unsigned) j));
+	return 0;
+}
+
+static int rbpa_cb_simple(str *s, medias_arr *pa, struct redis_list *list, void *ptr) {
 	int j;
 	j = str_to_i(s, 0);
 	t_ptr_array_add(pa, redis_list_get_idx_ptr(list, (unsigned) j));
@@ -1335,6 +1763,18 @@ static int json_build_list(callback_arg_t q, call_t *c, const char *key,
 		unsigned int idx, struct redis_list *list, parser_arg arg)
 {
 	return json_build_list_cb(q, c, key, idx, list, rbl_cb_simple, NULL, arg);
+}
+
+static int json_build_ps_list(callback_arg_t q, call_t *c, const char *key,
+		unsigned int idx, struct redis_list *list, parser_arg arg)
+{
+	return json_build_list_cb(q, c, key, idx, list, rbl_cb_ps_list, NULL, arg);
+}
+
+static int json_build_em_list(callback_arg_t q, call_t *c, const char *key,
+		unsigned int idx, struct redis_list *list, parser_arg arg)
+{
+	return json_build_list_cb(q, c, key, idx, list, rbl_cb_em_list, NULL, arg);
 }
 
 static int json_build_ptra(medias_arr *q, call_t *c, const char *key,
@@ -1369,7 +1809,7 @@ err2:
 	free(out->ptrs);
 	while (i) {
 		i--;
-		json_destroy_hash(&out->rh[i]);
+		redis_hash_destroy(&out->rh[i]);
 	}
 err1:
 	free(out->rh);
@@ -1418,7 +1858,7 @@ err:
 	rlog(LOG_ERR, "Crypto params error: %s", err);
 	return -1;
 }
-static int redis_hash_get_sdes_params(sdes_q *out, const struct redis_hash *h, const char *k) {
+int redis_decode_sdes_params(sdes_q *out, const struct redis_hash *h, const char *k) {
 	char key[32], tagkey[64];
 	const char *kk = k;
 	unsigned int tag;
@@ -1445,6 +1885,17 @@ static int redis_hash_get_sdes_params(sdes_q *out, const struct redis_hash *h, c
 	return 0;
 }
 
+int redis_decode_dtls_fingerprint(struct dtls_fingerprint *out, const struct redis_hash *h) {
+	str hash;
+	if (redis_hash_get_str(&hash, h, "hash_func"))
+		return 0;
+	out->hash_func = dtls_find_hash_func(&hash);
+	if (!out->hash_func || redis_hash_get_c_buf_f(out->digest, h, "fingerprint"))
+		return -1;
+	out->digest_len = out->hash_func->num_bytes;
+	return 0;
+}
+
 static int redis_sfds(call_t *c, struct redis_list *sfds) {
 	unsigned int i;
 	str family, intf_name;
@@ -1454,7 +1905,7 @@ static int redis_sfds(call_t *c, struct redis_list *sfds) {
 	struct local_intf *loc;
 	unsigned int loc_uid;
 	stream_fd *sfd;
-	int port, fd;
+	int port, fd, confirmed;
 	const char *err;
 
 	for (i = 0; i < sfds->len; i++) {
@@ -1505,6 +1956,9 @@ static int redis_sfds(call_t *c, struct redis_list *sfds) {
 		if (redis_hash_get_sdes_params1(&sfd->crypto.params, rh, "") == -1)
 			return -1;
 
+		if (!redis_hash_get_int(&confirmed, rh, "confirmed"))
+			sfd->confirmed = confirmed;
+
 		sfds->ptrs[i] = sfd;
 	}
 	return 0;
@@ -1512,6 +1966,23 @@ static int redis_sfds(call_t *c, struct redis_list *sfds) {
 err:
 	rlog(LOG_ERR, "Error creating sfd: %s", err);
 	return -1;
+}
+
+static int redis_decode_stream_fields(struct packet_stream *ps, const struct redis_hash *rh) {
+	str s;
+	int i;
+
+	if (redis_hash_get_a64(&ps->ps_flags, rh, "ps_flags"))
+		return -1;
+	if (redis_hash_get_endpoint(&ps->endpoint, rh, "endpoint"))
+		return -1;
+	if (redis_hash_get_endpoint(&ps->advertised_endpoint, rh, "advertised_endpoint"))
+		return -1;
+	if (!redis_hash_get_str(&s, rh, "learned_endpoint") && s.len)
+		redis_hash_get_endpoint(&ps->learned_endpoint, rh, "learned_endpoint");
+	if (!redis_hash_get_int(&i, rh, "el_flags"))
+		ps->el_flags = i;
+	return 0;
 }
 
 static int redis_streams(call_t *c, struct redis_list *streams) {
@@ -1527,13 +1998,9 @@ static int redis_streams(call_t *c, struct redis_list *streams) {
 			return -1;
 
 		atomic64_set_na(&ps->last_packet_us, now_us());
-		if (redis_hash_get_a64(&ps->ps_flags, rh, "ps_flags"))
+		if (redis_decode_stream_fields(ps, rh))
 			return -1;
 		if (redis_hash_get_unsigned((unsigned int *) &ps->component, rh, "component"))
-			return -1;
-		if (redis_hash_get_endpoint(&ps->endpoint, rh, "endpoint"))
-			return -1;
-		if (redis_hash_get_endpoint(&ps->advertised_endpoint, rh, "advertised_endpoint"))
 			return -1;
 		if (redis_hash_get_stats(ps->stats_in, rh, "stats"))
 			return -1;
@@ -1545,10 +2012,56 @@ static int redis_streams(call_t *c, struct redis_list *streams) {
 	return 0;
 }
 
+static void redis_decode_monologue_sdp(struct call_monologue *ml, const struct redis_hash *rh) {
+	str s;
+	long il;
+	/* s= */
+	if (!redis_hash_get_str(&s, rh, "sdp_session_name"))
+		memory_arena_str_cpy_free(&ml->sdp_session_name, &s);
+	/* t= */
+	if (!redis_hash_get_str(&s, rh, "sdp_session_timing"))
+		memory_arena_str_cpy_free(&ml->sdp_session_timing, &s);
+	/* o= */
+	if (!redis_hash_get_str(&s, rh, "sdp_orig_parsed")) {
+		ml->sdp_orig_in.parsed = 1;
+		redis_hash_get_llu(&ml->sdp_orig_in.version_num, rh, "sdp_orig_version_num");
+		if (!redis_hash_get_str(&s, rh, "sdp_orig_username"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.username, &s);
+		if (!redis_hash_get_str(&s, rh, "sdp_orig_session_id"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.session_id, &s);
+		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_network_type"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.network_type, &s);
+		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address_type"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.address_type, &s);
+		if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_in.address.address, &s);
+	}
+	/* o= last used of the other side*/
+	if (!redis_hash_get_str(&s, rh, "last_sdp_orig_parsed")) {
+		ml->sdp_orig_out.parsed = 1;
+		redis_hash_get_llu(&ml->sdp_orig_out.version_num, rh, "last_sdp_orig_version_num");
+		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_username"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.username, &s);
+		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_session_id"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.session_id, &s);
+		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_network_type"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.network_type, &s);
+		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address_type"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.address_type, &s);
+		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address"))
+			memory_arena_str_cpy_free(&ml->sdp_orig_out.address.address, &s);
+	}
+
+	ml->sdp_session_bandwidth.as = (!redis_hash_get_ld(&il, rh, "sdp_session_as")) ? il : -1;
+	ml->sdp_session_bandwidth.ct = (!redis_hash_get_ld(&il, rh, "sdp_session_ct")) ? il : -1;
+	ml->sdp_session_bandwidth.rr = (!redis_hash_get_ld(&il, rh, "sdp_session_rr")) ? il : -1;
+	ml->sdp_session_bandwidth.rs = (!redis_hash_get_ld(&il, rh, "sdp_session_rs")) ? il : -1;
+	ml->sdp_session_bandwidth.tias = (!redis_hash_get_ld(&il, rh, "sdp_session_tias")) ? il : -1;
+}
+
 static int redis_tags(call_t *c, struct redis_list *tags, parser_arg arg) {
 	unsigned int i;
 	int ii;
-	long il;
 	atomic64 a64;
 	struct redis_hash *rh;
 	struct call_monologue *ml;
@@ -1557,7 +2070,7 @@ static int redis_tags(call_t *c, struct redis_list *tags, parser_arg arg) {
 	for (i = 0; i < tags->len; i++) {
 		rh = &tags->rh[i];
 
-		ml = __monologue_create(c);
+		ml = __monologue_create(c, &c->callid);
 		if (!ml)
 			return -1;
 
@@ -1565,59 +2078,25 @@ static int redis_tags(call_t *c, struct redis_list *tags, parser_arg arg) {
 			return -1;
 		if (!redis_hash_get_str(&s, rh, "tag"))
 			__monologue_tag(ml, &s);
+		if (!redis_hash_get_str(&s, rh, "call_id"))
+			memory_arena_str_cpy_free(&ml->call_id, &s);
 		if (!redis_hash_get_str(&s, rh, "via-branch"))
 			__monologue_viabranch(ml, &s);
-		if (!redis_hash_get_str(&s, rh, "label"))
-			ml->label = call_str_cpy(&s);
+		if (!redis_hash_get_str(&s, rh, "label")) {
+			memory_arena_str_cpy_free(&ml->label, &s);
+			// index it as offer/answer does, or commands addressed by
+			// label fail on the restored call
+			t_hash_table_replace(c->labels, &ml->label, ml);
+		}
 		if (!redis_hash_get_str(&s, rh, "metadata"))
-			ml->metadata = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&ml->metadata, &s);
 		redis_hash_get_time_t(&ml->deleted_us, rh, "deleted");
 		if (!redis_hash_get_int(&ii, rh, "block_dtmf"))
 			ml->block_dtmf = ii;
 		if (!redis_hash_get_a64(&a64, rh, "ml_flags"))
 			ml->ml_flags = a64;
 
-		/* s= */
-		if (!redis_hash_get_str(&s, rh, "sdp_session_name"))
-			ml->sdp_session_name = call_str_cpy(&s);
-		/* t= */
-		if (!redis_hash_get_str(&s, rh, "sdp_session_timing"))
-			ml->sdp_session_timing = call_str_cpy(&s);
-		/* o= */
-		if (!redis_hash_get_str(&s, rh, "sdp_orig_parsed")) {
-			ml->sdp_orig_in.parsed = 1;
-			redis_hash_get_llu(&ml->sdp_orig_in.version_num, rh, "sdp_orig_version_num");
-			if (!redis_hash_get_str(&s, rh, "sdp_orig_username"))
-				ml->sdp_orig_in.username = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "sdp_orig_session_id"))
-				ml->sdp_orig_in.session_id = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "sdp_orig_address_network_type"))
-				ml->sdp_orig_in.address.network_type = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address_type"))
-				ml->sdp_orig_in.address.address_type = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "sdp_orig_address_address"))
-				ml->sdp_orig_in.address.address = call_str_cpy(&s);
-		}
-		/* o= last used of the other side*/
-		if (!redis_hash_get_str(&s, rh, "last_sdp_orig_parsed")) {
-			ml->sdp_orig_out.parsed = 1;
-			redis_hash_get_llu(&ml->sdp_orig_out.version_num, rh, "last_sdp_orig_version_num");
-			if (!redis_hash_get_str(&s, rh, "last_sdp_orig_username"))
-				ml->sdp_orig_out.username = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "last_sdp_orig_session_id"))
-				ml->sdp_orig_out.session_id = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_network_type"))
-				ml->sdp_orig_out.address.network_type = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address_type"))
-				ml->sdp_orig_out.address.address_type = call_str_cpy(&s);
-			if (!redis_hash_get_str(&s, rh, "last_sdp_orig_address_address"))
-				ml->sdp_orig_out.address.address = call_str_cpy(&s);
-		}
-
-		ml->sdp_session_bandwidth.as = (!redis_hash_get_ld(&il, rh, "sdp_session_as")) ? il : -1;
-		ml->sdp_session_bandwidth.ct = (!redis_hash_get_ld(&il, rh, "sdp_session_ct")) ? il : -1;
-		ml->sdp_session_bandwidth.rr = (!redis_hash_get_ld(&il, rh, "sdp_session_rr")) ? il : -1;
-		ml->sdp_session_bandwidth.rs = (!redis_hash_get_ld(&il, rh, "sdp_session_rs")) ? il : -1;
+		redis_decode_monologue_sdp(ml, rh);
 
 		if (redis_hash_get_str(&s, rh, "desired_family"))
 			return -1;
@@ -1651,16 +2130,54 @@ static rtp_payload_type *rbl_cb_plts_g(str *s, struct redis_list *list, void *pt
 
 	return pt;
 }
-static int rbl_cb_plts_r(str *s, callback_arg_t dummy, struct redis_list *list, void *ptr) {
-	struct call_media *med = ptr;
-	codec_store_add_raw(&med->codecs, rbl_cb_plts_g(s, list, ptr));
+static const char *redis_decode_codec_iter(str *value, unsigned int i, helper_arg arg) {
+	struct codec_store *store = arg.generic;
+	str *decoded = redis_parser->unescape(value->s, value->len);
+	struct call_media *media = store->media;
+	rtp_payload_type *pt = rbl_cb_plts_g(decoded, NULL, media);
+	g_free(decoded);
+	if (!pt)
+		return "invalid payload type";
+	codec_store_add_raw(store, pt);
+	return NULL;
+}
+
+int redis_decode_codec_store(const ng_parser_t *parser, parser_arg list, struct codec_store *store) {
+	const ng_parser_t *saved = redis_parser;
+	redis_parser = parser;
+	const char *err = parser->list_iter(parser, list, redis_decode_codec_iter, NULL, store);
+	redis_parser = saved;
+	return err ? -1 : 0;
+}
+
+static int redis_decode_media_fields(struct call_media *med, const struct redis_hash *rh) {
+	str s;
+	long il;
+
+	if (redis_hash_get_int(&med->ptime, rh, "ptime"))
+		return -1;
+	if (redis_hash_get_int(&med->maxptime, rh, "maxptime"))
+		return -1;
+	if (redis_hash_get_str(&s, rh, "protocol"))
+		return -1;
+	med->protocol = transport_protocol(&s);
+	if (redis_hash_get_str(&s, rh, "desired_family"))
+		return -1;
+	med->desired_family = get_socket_family_rfc(&s);
+
+	memory_arena_str_cpy_free(&med->format_str, !redis_hash_get_str(&s, rh, "format_str") ? &s : NULL);
+
+	/* bandwidth data is not critical */
+	med->sdp_media_bandwidth.as = (!redis_hash_get_ld(&il, rh, "bandwidth_as")) ? il : -1;
+	med->sdp_media_bandwidth.rr = (!redis_hash_get_ld(&il, rh, "bandwidth_rr")) ? il : -1;
+	med->sdp_media_bandwidth.rs = (!redis_hash_get_ld(&il, rh, "bandwidth_rs")) ? il : -1;
 	return 0;
 }
+
 static int json_medias(call_t *c, struct redis_list *medias, struct redis_list *tags,
 		parser_arg arg)
 {
 	unsigned int i;
-	long il;
 	struct redis_hash *rh;
 	struct call_media *med;
 	str s;
@@ -1675,25 +2192,15 @@ static int json_medias(call_t *c, struct redis_list *medias, struct redis_list *
 			return -1;
 		if (redis_hash_get_str(&s, rh, "type"))
 			return -1;
-		med->type = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&med->type, &s);
 		med->type_id = codec_get_type(&med->type);
-		if (!redis_hash_get_str(&s, rh, "format_str"))
-			med->format_str = call_str_cpy(&s);
 		if (!redis_hash_get_str(&s, rh, "media_id"))
-			med->media_id = call_str_cpy(&s);
+			memory_arena_str_cpy_free(&med->media_id, &s);
+		if (!redis_hash_get_str(&s, rh, "label"))
+			memory_arena_str_cpy_free(&med->label, &s);
 
-		if (redis_hash_get_int(&med->ptime, rh, "ptime"))
+		if (redis_decode_media_fields(med, rh))
 			return -1;
-		if (redis_hash_get_int(&med->maxptime, rh, "maxptime"))
-			return -1;
-
-		if (redis_hash_get_str(&s, rh, "protocol"))
-			return -1;
-		med->protocol = transport_protocol(&s);
-
-		if (redis_hash_get_str(&s, rh, "desired_family"))
-			return -1;
-		med->desired_family = get_socket_family_rfc(&s);
 
 		if (!redis_hash_get_str(&s, rh, "logical_intf")
 				&& !(med->logical_intf = get_logical_interface(&s, med->desired_family, 0)))
@@ -1706,17 +2213,17 @@ static int json_medias(call_t *c, struct redis_list *medias, struct redis_list *
 					"media_flags"))
 			return -1;
 
-		if (redis_hash_get_sdes_params(&med->sdes_in, rh, "sdes_in") < 0)
+		if (redis_decode_sdes_params(&med->sdes_in, rh, "sdes_in") < 0)
 			return -1;
-		if (redis_hash_get_sdes_params(&med->sdes_out, rh, "sdes_out") < 0)
+		if (redis_decode_sdes_params(&med->sdes_out, rh, "sdes_out") < 0)
 			return -1;
 
-		/* bandwidth data is not critical */
-		med->sdp_media_bandwidth.as = (!redis_hash_get_ld(&il, rh, "bandwidth_as")) ? il : -1;
-		med->sdp_media_bandwidth.rr = (!redis_hash_get_ld(&il, rh, "bandwidth_rr")) ? il : -1;
-		med->sdp_media_bandwidth.rs = (!redis_hash_get_ld(&il, rh, "bandwidth_rs")) ? il : -1;
 
-		json_build_list_cb(NULL, c, "payload_types", i, NULL, rbl_cb_plts_r, med, arg);
+		char payload_key[64];
+		snprintf(payload_key, sizeof(payload_key), "payload_types-%u", i);
+		parser_arg payloads = redis_parser->dict_get_expect(arg, payload_key, BENCODE_LIST);
+		if (payloads.gen && redis_decode_codec_store(redis_parser, payloads, &med->codecs))
+			return -1;
 		/* XXX dtls */
 
 		/* link monologue */
@@ -1742,7 +2249,7 @@ static int redis_maps(call_t *c, struct redis_list *maps) {
 		rh = &maps->rh[i];
 
 		/* from call.c:__get_endpoint_map() */
-		em = uid_alloc(&c->endpoint_maps);
+		em = iuid_alloc(&c->endpoint_maps);
 		t_queue_init(&em->intf_sfds);
 
 		em->wildcard = redis_hash_get_bool_flag(rh, "wildcard");
@@ -1833,7 +2340,7 @@ static int rbl_subs_cb(str *s, callback_arg_t dummy, struct redis_list *list, vo
 
 static int cb_tag_aliases(str *s, callback_arg_t dummy, struct redis_list *list, void *ptr) {
 	struct call_monologue *ml = ptr;
-	t_queue_push_tail(&ml->tag_aliases, call_str_dup(s));
+	t_queue_push_tail(&ml->tag_aliases, memory_arena_str_dup_lw(s));
 	return 0;
 }
 
@@ -1916,6 +2423,8 @@ static int json_link_streams(call_t *c, struct redis_list *streams,
 
 		if (json_build_list(&ps->sfds, c, "stream_sfds", i, sfds, arg))
 			return -1;
+		for (__auto_type sfd_link = ps->sfds.head; sfd_link; sfd_link = sfd_link->next)
+			stream_fd_inc(sfd_link->data);
 
 		if (json_build_list(&q, c, "rtp_sinks", i, streams, arg))
 			return -1;
@@ -1972,9 +2481,9 @@ static int json_link_medias(call_t *c, struct redis_list *medias,
 		struct call_media *med = medias->ptrs[i];
 		if (!med || !med->monologue)
 			continue;
-		if (json_build_list(&med->streams, c, "streams", i, streams, arg))
+		if (json_build_ps_list(&med->streams, c, "streams", i, streams, arg))
 			return -1;
-		if (json_build_list(&med->endpoint_maps, c, "maps", i, maps, arg))
+		if (json_build_em_list(&med->endpoint_maps, c, "maps", i, maps, arg))
 			return -1;
 
 		if (med->media_id.s)
@@ -1990,8 +2499,7 @@ static int json_link_medias(call_t *c, struct redis_list *medias,
 	return 0;
 }
 
-static int rbl_cb_intf_sfds(str *s, callback_arg_t qp, struct redis_list *list, void *ptr) {
-	sfd_intf_list_q *q = qp.siq;
+static int rbl_cb_intf_sfds(str *s, sfd_intf_list_q *q, struct redis_list *list, void *ptr) {
 	int i;
 	struct sfd_intf_list *il;
 	struct endpoint_map *em;
@@ -2032,43 +2540,177 @@ static int json_link_maps(call_t *c, struct redis_list *maps,
 		if (json_build_list_cb(&em->intf_sfds, c, "map_sfds", em->unique_id, sfds,
 				rbl_cb_intf_sfds, em, arg))
 			return -1;
+		for (__auto_type l = em->intf_sfds.head; l; l = l->next) {
+			struct sfd_intf_list *il = l->data;
+			for (__auto_type k = il->list.head; k; k = k->next)
+				stream_fd_inc(k->data);
+		}
 	}
 	return 0;
 }
 
-static const char *json_build_ssrc_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
-	struct call_media *md = arg.md;
+struct ssrc_table_keys {
+	const char *list;
+	const char *srtp_index;
+	const char *srtcp_index;
+	const char *payload_type;
+};
+static const struct ssrc_table_keys ssrc_table_keys_in = {
+	.list = "ssrc_table",
+	.srtp_index = "in_srtp_index",
+	.srtcp_index = "in_srtcp_index",
+	.payload_type = "in_payload_type",
+};
+static const struct ssrc_table_keys ssrc_table_keys_out = {
+	.list = "ssrc_out_table",
+	.srtp_index = "out_srtp_index",
+	.srtcp_index = "out_srtcp_index",
+	.payload_type = "out_payload_type",
+};
 
+static void json_build_ssrc_entry(struct ssrc_hash *ht, parser_arg dict, uint32_t ssrc,
+		const struct ssrc_table_keys *k)
+{
+	struct ssrc_entry_call *se = get_ssrc(ssrc, ht);
+	if (!se)
+		return;
+	atomic_set_na(&se->stats->ext_seq, parser_get_ll(dict, k->srtp_index));
+	atomic_set_na(&se->stats->rtcp_seq, parser_get_ll(dict, k->srtcp_index));
+	payload_tracker_add(&se->tracker, parser_get_ll(dict, k->payload_type));
+	obj_put(&se->h);
+}
+
+static const char *json_build_ssrc_in_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
+	json_build_ssrc_entry(&arg.md->ssrc_hash_in, dict, parser_get_ll(dict, "ssrc"),
+			&ssrc_table_keys_in);
+	return NULL;
+}
+
+static const char *json_build_ssrc_out_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
+	json_build_ssrc_entry(&arg.md->ssrc_hash_out, dict, parser_get_ll(dict, "ssrc"),
+			&ssrc_table_keys_out);
+	return NULL;
+}
+
+// records without an "ssrc_out_table" list: each entry is restored into both hashes
+static const char *json_build_ssrc_legacy_iter(const ng_parser_t *parser, parser_arg dict, helper_arg arg) {
 	uint32_t ssrc = parser_get_ll(dict, "ssrc");
-	struct ssrc_entry_call *se_in = get_ssrc(ssrc, &md->ssrc_hash_in);
-	struct ssrc_entry_call *se_out = get_ssrc(ssrc, &md->ssrc_hash_out);
-
-	if (se_in) {
-		atomic_set_na(&se_in->stats->ext_seq, parser_get_ll(dict, "in_srtp_index"));
-		atomic_set_na(&se_in->stats->rtcp_seq, parser_get_ll(dict, "in_srtcp_index"));
-		payload_tracker_add(&se_in->tracker, parser_get_ll(dict, "in_payload_type"));
-		obj_put(&se_in->h);
-	}
-	if (se_out) {
-		atomic_set_na(&se_out->stats->ext_seq, parser_get_ll(dict, "out_srtp_index"));
-		atomic_set_na(&se_out->stats->rtcp_seq, parser_get_ll(dict, "out_srtcp_index"));
-		payload_tracker_add(&se_out->tracker, parser_get_ll(dict, "out_payload_type"));
-		obj_put(&se_out->h);
-	}
-
+	json_build_ssrc_entry(&arg.md->ssrc_hash_in, dict, ssrc, &ssrc_table_keys_in);
+	json_build_ssrc_entry(&arg.md->ssrc_hash_out, dict, ssrc, &ssrc_table_keys_out);
 	return NULL;
 }
 
 static int json_build_ssrc(struct call_media *md, parser_arg arg) {
 	char tmp[2048];
-	snprintf(tmp, sizeof(tmp), "ssrc_table-%u", md->unique_id);
+
+	snprintf(tmp, sizeof(tmp), "%s-%u", ssrc_table_keys_out.list, md->unique_id);
+	parser_arg out_list = redis_parser->dict_get_expect(arg, tmp, BENCODE_LIST);
+	if (out_list.gen)
+		redis_parser->list_iter(redis_parser, out_list, NULL, json_build_ssrc_out_iter, md);
+
+	snprintf(tmp, sizeof(tmp), "%s-%u", ssrc_table_keys_in.list, md->unique_id);
 	parser_arg list = redis_parser->dict_get_expect(arg, tmp, BENCODE_LIST);
 	if (!list.gen) {
 		// non-fatal for backwards compatibility
 		return 0;
 	}
-	redis_parser->list_iter(redis_parser, list, NULL, json_build_ssrc_iter, md);
+	redis_parser->list_iter(redis_parser, list, NULL,
+			out_list.gen ? json_build_ssrc_in_iter : json_build_ssrc_legacy_iter, md);
 	return 0;
+}
+
+static int checkpoint_get_int(int64_t *out, const struct redis_hash *h, const char *k) {
+	str *s = g_hash_table_lookup(h->ht, k);
+	if (!s || !s->len)
+		return -1;
+	char *end = NULL;
+	errno = 0;
+	long long v = strtoll(s->s, &end, 10);
+	if (errno || !end || end != s->s + s->len)
+		return -1;
+	*out = v;
+	return 0;
+}
+
+static int redis_restore_checkpoints(call_t *c, parser_arg root) {
+	IQUEUE_FOREACH(&c->monologues, ml) {
+		struct redis_hash rh;
+		// absent for a call written by a version that had no checkpoints
+		if (json_get_hash(&rh, "checkpoint", ml->unique_id, root))
+			continue;
+
+		int64_t pending = 0;
+		str snap = STR_NULL;
+		int bad = checkpoint_get_int(&pending, &rh, "pending");
+		/* the hash owns its values; copy out before it's destroyed */
+		if (!bad) {
+			str stored;
+			if (!redis_hash_get_str(&stored, &rh, "snapshot"))
+				snap = str_dup_str(&stored);
+		}
+		redis_hash_destroy(&rh);
+		if (bad) {
+			str_free_dup(&snap);
+			return -1;
+		}
+
+		ml->checkpoint = g_new0(__typeof(*ml->checkpoint), 1);
+		ml->checkpoint->pending = pending && snap.len;
+		if (ml->checkpoint->pending)
+			ml->checkpoint->snapshot = snap;
+		else
+			str_free_dup(&snap);
+	}
+	return 0;
+}
+
+struct redis_parsed_record {
+	JsonParser *json;
+	arena_t benc;
+	bool benc_valid;
+	const ng_parser_t *parser;
+};
+
+static const char *redis_parse_record(const str *record, parser_arg *root,
+		struct redis_parsed_record *out)
+{
+	ZERO(*out);
+	if (!record->len)
+		return "empty record";
+
+	if (record->s[0] == '{') {
+		out->json = json_parser_new();
+		if (!json_parser_load_from_data(out->json, record->s, record->len, NULL))
+			return "could not parse JSON data";
+		JsonNode *json_root = json_parser_get_root(out->json);
+		if (!json_root)
+			return "could not read JSON data";
+		root->json = json_root;
+		redis_parser = out->parser = &ng_parser_json;
+		return NULL;
+	}
+
+	if (record->s[0] == 'd') {
+		if (!arena_init(&out->benc, g_malloc, g_free))
+			return "failed to initialise bencode buffer";
+		out->benc_valid = true;
+		bencode_item_t *benc_root = bencode_decode_expect_str(&out->benc, record,
+				BENCODE_DICTIONARY);
+		if (!benc_root)
+			return "failed to decode bencode dictionary";
+		root->benc = benc_root;
+		redis_parser = out->parser = &ng_parser_native;
+		return NULL;
+	}
+
+	return "Unrecognised serial format";
+}
+
+static void redis_parsed_record_free(struct redis_parsed_record *p) {
+	if (p->json)
+		g_object_unref(p->json);
+	if (p->benc_valid)
+		arena_free(&p->benc);
 }
 
 static void json_restore_call(struct redis *r, const str *callid, bool foreign) {
@@ -2082,10 +2724,7 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 	const char *err = 0;
 	int i;
 	atomic64 a64;
-	JsonNode *json_root = NULL;
-	JsonParser *parser = NULL;
-	bencode_item_t *benc_root = NULL;
-	bencode_buffer_t buf = {0};
+	struct redis_parsed_record parsed = {0};
 
 	mutex_lock(&r->lock);
 	rr_jsonStr = redis_get(r, REDIS_REPLY_STRING, "GET " PB, PBSTR(callid));
@@ -2100,35 +2739,9 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 
 	parser_arg root = {0};
 
-	if (rr_jsonStr->str[0] == '{') {
-		parser = json_parser_new();
-		err = "could not parse JSON data";
-		if (!json_parser_load_from_data (parser, rr_jsonStr->str, -1, NULL))
-			goto err1;
-		json_root = json_parser_get_root(parser);
-		err = "could not read JSON data";
-		if (!json_root)
-			goto err1;
-		root.json = json_root;
-		redis_parser = &ng_parser_json;
-	}
-	else if (rr_jsonStr->str[0] == 'd') {
-		int ret = bencode_buffer_init(&buf);
-		err = "failed to initialise bencode buffer";
-		if (ret)
-			goto err1;
-		err = "failed to decode bencode dictionary";
-		benc_root = bencode_decode_expect_str(&buf, &STR_LEN(rr_jsonStr->str, rr_jsonStr->len),
-				BENCODE_DICTIONARY);
-		if (!benc_root)
-			goto err1;
-		redis_parser = &ng_parser_native;
-		root.benc = benc_root;
-	}
-	else {
-		err = "Unrecognised serial format";
+	err = redis_parse_record(&STR_LEN(rr_jsonStr->str, rr_jsonStr->len), &root, &parsed);
+	if (err)
 		goto err1;
-	}
 
 	c = call_get_or_create(callid, false);
 	err = "failed to create call struct";
@@ -2182,7 +2795,7 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 	redis_hash_get_time_t(&c->deleted_us, &call, "deleted");
 	redis_hash_get_time_t(&c->ml_deleted_us, &call, "ml_deleted");
 	if (!redis_hash_get_str(&id, &call, "created_from"))
-		c->created_from = call_str_cpy(&id);
+		memory_arena_str_cpy_free(&c->created_from, &id);
 	if (!redis_hash_get_int(&i, &call, "block_dtmf"))
 		c->block_dtmf = i;
 	if (!redis_hash_get_a64(&a64, &call, "call_flags"))
@@ -2223,21 +2836,27 @@ static void json_restore_call(struct redis *r, const str *callid, bool foreign) 
 	err = "failed to link maps";
 	if (json_link_maps(c, &maps, &sfds, root))
 		goto err8;
+	if (redis_restore_checkpoints(c, root)) {
+		/* auxiliary state: an unreadable payload disables rollback rather than
+		 * discarding an otherwise usable call */
+		call_checkpoint_free_all(c);
+		ilog(LOG_WARNING, "Ignoring invalid checkpoint data while restoring call");
+	}
 
 	// presence of this key determines whether we were recording at all
 	if (!redis_hash_get_str(&s, &call, "recording_meta_prefix")) {
-		c->recording_meta_prefix = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_meta_prefix, &s);
 		// coverity[check_return : FALSE]
 		redis_hash_get_str(&s, &call, "recording_metadata");
-		c->metadata = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->metadata, &s);
 		redis_hash_get_str(&s, &call, "recording_file");
-		c->recording_file = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_file, &s);
 		redis_hash_get_str(&s, &call, "recording_path");
-		c->recording_path = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_path, &s);
 		redis_hash_get_str(&s, &call, "recording_pattern");
-		c->recording_pattern = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_pattern, &s);
 		redis_hash_get_str(&s, &call, "recording_random_tag");
-		c->recording_random_tag = call_str_cpy(&s);
+		memory_arena_str_cpy_free(&c->recording_random_tag, &s);
 		recording_start_daemon(c);
 	}
 
@@ -2261,18 +2880,16 @@ err5:
 err4:
 	json_destroy_list(&tags);
 err3:
-	json_destroy_hash(&call);
+	redis_hash_destroy(&call);
 err2:
 	rwlock_unlock_w(&c->master_lock);
 err1:
-	if (parser)
-		g_object_unref (parser);
+	redis_parsed_record_free(&parsed);
 	if (rr_jsonStr)
-		freeReplyObject(rr_jsonStr);	
-	bencode_buffer_free(&buf);
+		freeReplyObject(rr_jsonStr);
 	if (err) {
 		mutex_lock(&r->lock);
-		if (r->ctx && r->ctx->err)
+		if (!r->reconnecting && r->ctx && r->ctx->err)
 			rlog(LOG_WARNING, "Failed to restore call ID '" STR_FORMAT_M "' from Redis: %s (%s)",
 					STR_FMT_M(callid),
 					err, r->ctx->errstr);
@@ -2281,24 +2898,30 @@ err1:
 					STR_FMT_M(callid),
 					err);
 		mutex_unlock(&r->lock);
-		if (c)
+		if (c) {
+			// not yet flagged foreign, but redis_hosted_db may already be the
+			// owner's DB: keep call_destroy() from deleting the owner's key
+			if (foreign)
+				c->redis_hosted_db = -1;
 			call_destroy(c);
+		}
 		release_closed_sockets();
-		if (must_release_pop) // avoid deadlock with redis_notify->lock below
+		if (must_release_pop) // avoid deadlock with rtpe_redis_write->lock below
 			redis_ports_release_pop(false);
 		must_release_pop = false;
 
-		mutex_lock(&rtpe_redis_write->lock);
+		// a foreign call's key is its owner's; ours is deleted in our own
+		// DB (the notification connection has the last notification's DB)
+		if (!foreign) {
+			mutex_lock(&rtpe_redis_write->lock);
 
-		redis_select_db(rtpe_redis_write, rtpe_redis_write->db);
+			// as in redis_do_delete(): a reconnect is waited for
+			while (rtpe_redis_write->reconnecting)
+				cond_wait(&rtpe_redis_write->reconnect_cond, &rtpe_redis_write->lock);
+			redis_select_db(rtpe_redis_write, rtpe_redis_write->db);
 
-		redisCommandNR(rtpe_redis_write->ctx, "DEL " PB, PBSTR(callid));
-		mutex_unlock(&rtpe_redis_write->lock);
-
-		if (rtpe_redis_notify) {
-			mutex_lock(&rtpe_redis_notify->lock);
-			redisCommandNR(rtpe_redis_notify->ctx, "DEL " PB, PBSTR(callid));
-			mutex_unlock(&rtpe_redis_notify->lock);
+			redisCommandNR(rtpe_redis_write->ctx, "DEL " PB, PBSTR(callid));
+			mutex_unlock(&rtpe_redis_write->lock);
 		}
 	}
 	if (c)
@@ -2419,14 +3042,14 @@ err:
 }
 
 #define JSON_ADD_LIST_STRING(f,...) do { \
-		int len = snprintf(tmp,sizeof(tmp), f, __VA_ARGS__); \
+		size_t len = rtpe_snprintf(tmp,sizeof(tmp), f, __VA_ARGS__); \
 		char enc[len * 3 + 1]; \
 		str encstr = parser->escape(enc, tmp, len); \
 		parser->list_add_str_dup(inner, &encstr); \
 	} while (0)
 #define JSON_SET_NSTRING(a,b,c,...) do { \
 		char tmp1[128]; \
-		int len = snprintf(tmp1, sizeof(tmp1), c, __VA_ARGS__); \
+		size_t len = rtpe_snprintf(tmp1, sizeof(tmp1), c, __VA_ARGS__); \
 		char enc[len * 3 + 1]; \
 		str encstr = parser->escape(enc, tmp1, len); \
 		char tmp2[256]; \
@@ -2443,7 +3066,7 @@ err:
 	} while (0)
 #define JSON_SET_SIMPLE(a,c,...) do { \
 		char tbuf[128]; \
-		int len = snprintf(tbuf, sizeof(tbuf), c, __VA_ARGS__); \
+		size_t len = rtpe_snprintf(tbuf, sizeof(tbuf), c, __VA_ARGS__); \
 		char enc[len * 3 + 1]; \
 		str encstr = parser->escape(enc, tbuf, len); \
 		parser->dict_add_str_dup(inner, a, &encstr); \
@@ -2455,6 +3078,23 @@ err:
 	} while (0)
 #define JSON_SET_SIMPLE_CSTR(a,d) parser->dict_add_str_dup(inner, a, STR_PTR(d))
 #define JSON_SET_SIMPLE_STR(a,d) parser->dict_add_str_dup(inner, a, d)
+
+void redis_encode_codec_store(const ng_parser_t *parser, parser_arg list,
+		const struct codec_store *store)
+{
+	char tmp[1024];
+	for (auto_iter(l, store->codec_prefs.head); l; l = l->next) {
+		rtp_payload_type *pt = l->data;
+		size_t len = rtpe_snprintf(tmp, sizeof(tmp), "%u/" STR_FORMAT "/%u/" STR_FORMAT
+				"/%i/%i/" STR_FORMAT "/" STR_FORMAT,
+				pt->payload_type, STR_FMT(&pt->encoding), pt->clock_rate,
+				STR_FMT(&pt->encoding_parameters), pt->bitrate, pt->ptime,
+				STR_FMT(&pt->format_parameters), STR_FMT(&pt->codec_opts));
+		char encoded[len * 3 + 1];
+		str value = parser->escape(encoded, tmp, len);
+		parser->list_add_str_dup(list, &value);
+	}
+}
 
 static void json_update_crypto_params(const ng_parser_t *parser, parser_arg inner,
 		const char *key, struct crypto_params *p)
@@ -2474,15 +3114,14 @@ static void json_update_crypto_params(const ng_parser_t *parser, parser_arg inne
 		JSON_SET_NSTRING_LEN("%s-mki", key, p->mki_len, (char *) p->mki);
 }
 
-static int json_update_sdes_params(const ng_parser_t *parser, parser_arg inner, const char *pref,
-		unsigned int unique_id,
-		const char *k, sdes_q *q)
+int redis_encode_sdes_params(const ng_parser_t *parser, parser_arg inner, const char *k,
+		const sdes_q *q)
 {
 	unsigned int iter = 0;
 	char keybuf[32];
 	const char *key = k;
 
-	for (__auto_type l = q->head; l; l = l->next) {
+	for (auto_iter(l, q->head); l; l = l->next) {
 		struct crypto_params_sdes *cps = l->data;
 		struct crypto_params *p = &cps->params;
 
@@ -2499,8 +3138,7 @@ static int json_update_sdes_params(const ng_parser_t *parser, parser_arg inner, 
 	return 0;
 }
 
-static void json_update_dtls_fingerprint(const ng_parser_t *parser, parser_arg inner, const char *pref,
-		unsigned int unique_id,
+void redis_encode_dtls_fingerprint(const ng_parser_t *parser, parser_arg inner,
 		const struct dtls_fingerprint *f)
 {
 	if (!f->hash_func)
@@ -2510,345 +3148,900 @@ static void json_update_dtls_fingerprint(const ng_parser_t *parser, parser_arg i
 	JSON_SET_SIMPLE_LEN("fingerprint", sizeof(f->digest), (char *) f->digest);
 }
 
-/**
- * encodes the few (k,v) pairs for one call under one json structure
- */
+static void json_update_detected_endpoints(const ng_parser_t *parser, parser_arg inner,
+		const struct packet_stream *ps)
+{
+	/* NSTRING: the key is built at runtime, so the parser must duplicate it */
+	for (unsigned int i = 0; i < G_N_ELEMENTS(ps->detected_endpoints); i++)
+		JSON_SET_NSTRING_CSTR("detected_endpoint-%u", i,
+				ps->detected_endpoints[i].address.family
+				? endpoint_print_buf(&ps->detected_endpoints[i]) : "");
+}
 
-static str redis_encode_json(ng_parser_ctx_t *ctx, call_t *c, void **to_free) {
 
+static void redis_encode_ml_basic(struct call_monologue *ml, const ng_parser_t *parser, parser_arg root) {
+	char tmp[128];
+
+	snprintf(tmp, sizeof(tmp), "tag-%u", ml->unique_id);
+	parser_arg inner = parser->dict_add_dict_dup(root, tmp);
+
+	JSON_SET_SIMPLE("created", "%" PRId64, ml->created_us);
+	JSON_SET_SIMPLE("deleted", "%" PRId64, ml->deleted_us);
+	JSON_SET_SIMPLE("block_dtmf", "%i", ml->block_dtmf);
+	JSON_SET_SIMPLE("ml_flags", "%" PRIu64, atomic64_get_na(&ml->ml_flags));
+	JSON_SET_SIMPLE_CSTR("desired_family", ml->desired_family ? ml->desired_family->rfc_name : "");
+	if (ml->logical_intf)
+		JSON_SET_SIMPLE_STR("logical_intf", &ml->logical_intf->name);
+
+	if (ml->tag.s)
+		JSON_SET_SIMPLE_STR("tag", &ml->tag);
+	if (ml->call_id.s)
+		JSON_SET_SIMPLE_STR("call_id", &ml->tag);
+	if (ml->viabranch.s)
+		JSON_SET_SIMPLE_STR("via-branch", &ml->viabranch);
+	if (ml->label.s)
+		JSON_SET_SIMPLE_STR("label", &ml->label);
+	if (ml->metadata.s)
+		JSON_SET_SIMPLE_STR("metadata", &ml->metadata);
+
+	JSON_SET_SIMPLE_STR("sdp_session_name", &ml->sdp_session_name);
+	JSON_SET_SIMPLE_STR("sdp_session_timing", &ml->sdp_session_timing);
+
+	if (ml->sdp_orig_in.parsed) {
+		JSON_SET_SIMPLE_STR("sdp_orig_username", &ml->sdp_orig_in.username);
+		JSON_SET_SIMPLE_STR("sdp_orig_session_id", &ml->sdp_orig_in.session_id);
+		JSON_SET_SIMPLE("sdp_orig_version_num", "%llu", ml->sdp_orig_in.version_num);
+		JSON_SET_SIMPLE("sdp_orig_parsed", "%u", ml->sdp_orig_in.parsed);
+		JSON_SET_SIMPLE_STR("sdp_orig_address_network_type", &ml->sdp_orig_in.address.network_type);
+		JSON_SET_SIMPLE_STR("sdp_orig_address_address_type", &ml->sdp_orig_in.address.address_type);
+		JSON_SET_SIMPLE_STR("sdp_orig_address_address", &ml->sdp_orig_in.address.address);
+	}
+	if (ml->sdp_orig_out.parsed) {
+		JSON_SET_SIMPLE_STR("last_sdp_orig_username", &ml->sdp_orig_out.username);
+		JSON_SET_SIMPLE_STR("last_sdp_orig_session_id", &ml->sdp_orig_out.session_id);
+		JSON_SET_SIMPLE("last_sdp_orig_version_num", "%llu", ml->sdp_orig_out.version_num);
+		JSON_SET_SIMPLE("last_sdp_orig_parsed", "%u", ml->sdp_orig_out.parsed);
+		JSON_SET_SIMPLE_STR("last_sdp_orig_address_network_type", &ml->sdp_orig_out.address.network_type);
+		JSON_SET_SIMPLE_STR("last_sdp_orig_address_address_type", &ml->sdp_orig_out.address.address_type);
+		JSON_SET_SIMPLE_STR("last_sdp_orig_address_address", &ml->sdp_orig_out.address.address);
+	}
+
+	if (ml->sdp_session_bandwidth.as >= 0)
+		JSON_SET_SIMPLE("sdp_session_as", "%ld", ml->sdp_session_bandwidth.as);
+	if (ml->sdp_session_bandwidth.ct >= 0)
+		JSON_SET_SIMPLE("sdp_session_ct", "%ld", ml->sdp_session_bandwidth.ct);
+	if (ml->sdp_session_bandwidth.rr >= 0)
+		JSON_SET_SIMPLE("sdp_session_rr", "%ld", ml->sdp_session_bandwidth.rr);
+	if (ml->sdp_session_bandwidth.rs >= 0)
+		JSON_SET_SIMPLE("sdp_session_rs", "%ld", ml->sdp_session_bandwidth.rs);
+	if (ml->sdp_session_bandwidth.tias >= 0)
+		JSON_SET_SIMPLE("sdp_session_tias", "%ld", ml->sdp_session_bandwidth.tias);
+	if (ml->last_out_sdp && ml->last_out_sdp->len)
+		JSON_SET_SIMPLE_LEN("last_out_sdp", ml->last_out_sdp->len,
+				ml->last_out_sdp->str);
+
+	snprintf(tmp, sizeof(tmp), "medias-%u", ml->unique_id);
+	inner = parser->dict_add_list_dup(root, tmp);
+	for (unsigned int j = 0; j < ml->medias->len; j++) {
+		struct call_media *media = ml->medias->pdata[j];
+		JSON_ADD_LIST_STRING("%u", media ? media->unique_id : -1);
+	}
+
+}
+
+
+static void redis_encode_ssrc_table(const ng_parser_t *parser, parser_arg root, unsigned int media_id,
+		struct ssrc_hash *ht, const struct ssrc_table_keys *k)
+{
+	char tmp[128];
+
+	LOCK(&ht->lock);
+	snprintf(tmp, sizeof(tmp), "%s-%u", k->list, media_id);
+	parser_arg list = parser->dict_add_list_dup(root, tmp);
+	for (__auto_type m = ht->nq.head; m; m = m->next) {
+		struct ssrc_entry_call *se = m->data;
+		parser_arg inner = parser->list_add_dict(list);
+
+		JSON_SET_SIMPLE("ssrc", "%" PRIu32, se->h.ssrc);
+		JSON_SET_SIMPLE(k->srtp_index, "%u", atomic_get_na(&se->stats->ext_seq));
+		JSON_SET_SIMPLE(k->srtcp_index, "%u", atomic_get_na(&se->stats->rtcp_seq));
+		JSON_SET_SIMPLE(k->payload_type, "%i", se->tracker.most[0]);
+		// XXX add rest of info
+	}
+}
+
+static parser_arg redis_encode_media_basic(struct call_media *media, const ng_parser_t *parser, parser_arg root) {
+	char tmp[128];
+
+	snprintf(tmp, sizeof(tmp), "payload_types-%u", media->unique_id);
+	parser_arg inner = parser->dict_add_list_dup(root, tmp);
+	redis_encode_codec_store(parser, inner, &media->codecs);
+
+	// SSRC table dump
+	redis_encode_ssrc_table(parser, root, media->unique_id, &media->ssrc_hash_in,
+			&ssrc_table_keys_in);
+	redis_encode_ssrc_table(parser, root, media->unique_id, &media->ssrc_hash_out,
+			&ssrc_table_keys_out);
+
+	snprintf(tmp, sizeof(tmp), "media-%u", media->unique_id);
+	inner = parser->dict_add_dict_dup(root, tmp);
+
+	JSON_SET_SIMPLE("tag","%u", media->monologue->unique_id);
+	JSON_SET_SIMPLE("index","%u", media->index);
+	JSON_SET_SIMPLE_STR("type", &media->type);
+	if (media->format_str.s)
+		JSON_SET_SIMPLE_STR("format_str", &media->format_str);
+	if (media->media_id.s)
+		JSON_SET_SIMPLE_STR("media_id", &media->media_id);
+	if (media->label.s)
+		JSON_SET_SIMPLE_STR("label", &media->label);
+	JSON_SET_SIMPLE_CSTR("protocol", media->protocol ? media->protocol->name : "");
+	JSON_SET_SIMPLE_CSTR("desired_family", media->desired_family ? media->desired_family->rfc_name : "");
+	if (media->logical_intf)
+		JSON_SET_SIMPLE_STR("logical_intf", &media->logical_intf->name);
+	JSON_SET_SIMPLE("ptime","%i", media->ptime);
+	JSON_SET_SIMPLE("maxptime","%i", media->maxptime);
+	JSON_SET_SIMPLE("media_flags", "%" PRIu64, atomic64_get_na(&media->media_flags));
+
+	if (media->sdp_media_bandwidth.as >= 0)
+		JSON_SET_SIMPLE("bandwidth_as","%ld", media->sdp_media_bandwidth.as);
+	if (media->sdp_media_bandwidth.rr >= 0)
+		JSON_SET_SIMPLE("bandwidth_rr","%ld", media->sdp_media_bandwidth.rr);
+	if (media->sdp_media_bandwidth.rs >= 0)
+		JSON_SET_SIMPLE("bandwidth_rs","%ld", media->sdp_media_bandwidth.rs);
+	if (media->sdp_media_bandwidth.ct >= 0)
+		JSON_SET_SIMPLE("bandwidth_ct","%ld", media->sdp_media_bandwidth.ct);
+	if (media->sdp_media_bandwidth.tias >= 0)
+		JSON_SET_SIMPLE("bandwidth_tias","%ld", media->sdp_media_bandwidth.tias);
+
+	redis_encode_sdes_params(parser, inner, "sdes_in", &media->sdes_in);
+	redis_encode_sdes_params(parser, inner, "sdes_out", &media->sdes_out);
+	redis_encode_dtls_fingerprint(parser, inner, &media->fingerprint);
+
+	return inner;
+}
+
+
+static parser_arg redis_encode_stream_basic(struct packet_stream *ps, const ng_parser_t *parser, parser_arg root) {
+	char tmp[128];
+
+	snprintf(tmp, sizeof(tmp), "stream_sfds-%u", ps->unique_id);
+	parser_arg inner = parser->dict_add_list_dup(root, tmp);
+	for (__auto_type k = ps->sfds.head; k; k = k->next) {
+		stream_fd *sfd = k->data;
+		JSON_ADD_LIST_STRING("%u", sfd->unique_id);
+	}
+
+	snprintf(tmp, sizeof(tmp), "stream-%u", ps->unique_id);
+	inner = parser->dict_add_dict_dup(root, tmp);
+
+	JSON_SET_SIMPLE("media","%u",ps->media->unique_id);
+	JSON_SET_SIMPLE("sfd","%u",ps->selected_sfd ? ps->selected_sfd->unique_id : -1);
+	JSON_SET_SIMPLE("rtcp_sibling","%u",ps->rtcp_sibling ? ps->rtcp_sibling->unique_id : -1);
+	JSON_SET_SIMPLE("ps_flags", "%" PRIu64, atomic64_get_na(&ps->ps_flags));
+	JSON_SET_SIMPLE("component","%u",ps->component);
+	JSON_SET_SIMPLE_CSTR("endpoint",endpoint_print_buf(&ps->endpoint));
+	JSON_SET_SIMPLE_CSTR("advertised_endpoint",endpoint_print_buf(&ps->advertised_endpoint));
+	JSON_SET_SIMPLE_CSTR("learned_endpoint",
+			ps->learned_endpoint.address.family
+			? endpoint_print_buf(&ps->learned_endpoint) : "");
+	JSON_SET_SIMPLE("el_flags", "%u", (unsigned int) ps->el_flags);
+
+	JSON_SET_SIMPLE("stats-packets","%" PRIu64, atomic64_get_na(&ps->stats_in->packets));
+	JSON_SET_SIMPLE("stats-bytes","%" PRIu64, atomic64_get_na(&ps->stats_in->bytes));
+	JSON_SET_SIMPLE("stats-errors","%" PRIu64, atomic64_get_na(&ps->stats_in->errors));
+
+	json_update_crypto_params(parser, inner, "", &ps->crypto.params);
+
+	return inner;
+}
+
+
+static str redis_encode_json_ml(ng_parser_ctx_t *ctx, call_t *c, void **to_free,
+		struct call_monologue *ml)
+{
 	char tmp[128];
 	const ng_parser_t *parser = ctx->parser;
 
 	parser_arg root = parser->dict(ctx);
 
-	{
-		parser_arg inner = parser->dict_add_dict(root, "json");
+	parser_arg inner;
 
-		{
-			JSON_SET_SIMPLE("created","%" PRId64, c->created);
-			JSON_SET_SIMPLE("destroyed","%" PRId64, c->destroyed);
-			JSON_SET_SIMPLE("last_signal","%" PRId64, c->last_signal_us);
-			JSON_SET_SIMPLE("tos","%u", (int) c->tos);
-			JSON_SET_SIMPLE("deleted","%" PRId64, c->deleted_us);
-			JSON_SET_SIMPLE("num_sfds","%u", t_queue_get_length(&c->stream_fds));
-			JSON_SET_SIMPLE("num_streams","%u", t_queue_get_length(&c->streams));
-			JSON_SET_SIMPLE("num_medias","%u", t_queue_get_length(&c->medias));
-			JSON_SET_SIMPLE("num_tags","%u", t_queue_get_length(&c->monologues));
-			JSON_SET_SIMPLE("num_maps","%u", t_queue_get_length(&c->endpoint_maps));
-			JSON_SET_SIMPLE("ml_deleted","%" PRId64, c->ml_deleted_us);
-			JSON_SET_SIMPLE("redis_hosted_db","%u", c->redis_hosted_db);
-			JSON_SET_SIMPLE_STR("recording_metadata", &c->metadata);
-			JSON_SET_SIMPLE("block_dtmf","%i", c->block_dtmf);
-			JSON_SET_SIMPLE("call_flags", "%" PRIu64, atomic64_get_na(&c->call_flags));
+	redis_encode_ml_basic(ml, parser, root);
 
-			if (c->created_from.len)
-				JSON_SET_SIMPLE_STR("created_from", &c->created_from);
-			if (c->recording_meta_prefix.len)
-				JSON_SET_SIMPLE_STR("recording_meta_prefix", &c->recording_meta_prefix);
-			if (c->recording_file.len)
-				JSON_SET_SIMPLE_STR("recording_file", &c->recording_file);
-			if (c->recording_path.len)
-				JSON_SET_SIMPLE_STR("recording_path", &c->recording_path);
-			if (c->recording_pattern.len)
-				JSON_SET_SIMPLE_STR("recording_pattern", &c->recording_pattern);
-			if (c->recording_random_tag.len)
-				JSON_SET_SIMPLE_STR("recording_random_tag", &c->recording_random_tag);
+	for (unsigned int i = 0; i < ml->medias->len; i++) {
+		__auto_type media = ml->medias->pdata[i];
+		if (!media)
+			continue;
+
+		inner = redis_encode_media_basic(media, parser, root);
+
+		if (media->tls_id.s)
+			JSON_SET_SIMPLE_STR("tls_id", &media->tls_id);
+		if (media->fp_hash_func)
+			JSON_SET_SIMPLE_CSTR("preferred_hash_func",
+					media->fp_hash_func->name);
+		if (media->endpoint_map)
+			JSON_SET_SIMPLE("endpoint_map", "%u",
+					media->endpoint_map->unique_id);
+
+		unsigned int num_cands = 0;
+		for (__auto_type m = media->ice_candidates.head; m; m = m->next)
+			num_cands++;
+		JSON_SET_SIMPLE("num_ice_candidates", "%u", num_cands);
+		JSON_SET_SIMPLE("had_ice", "%i", media->ice_agent ? 1 : 0);
+		if (media->ice_agent) {
+			JSON_SET_SIMPLE_STR("ice_ufrag_local", &media->ice_agent->ufrag[0]);
+			JSON_SET_SIMPLE_STR("ice_ufrag_remote", &media->ice_agent->ufrag[1]);
+			JSON_SET_SIMPLE_STR("ice_pwd_local", &media->ice_agent->pwd[0]);
+			JSON_SET_SIMPLE_STR("ice_pwd_remote", &media->ice_agent->pwd[1]);
 		}
 
-		for (__auto_type l = c->stream_fds.head; l; l = l->next) {
-			stream_fd *sfd = l->data;
-
-			snprintf(tmp, sizeof(tmp), "sfd-%u", sfd->unique_id);
+		unsigned int ci = 0;
+		for (__auto_type m = media->ice_candidates.head; m; m = m->next, ci++) {
+			const struct ice_candidate *cand = m->data;
+			snprintf(tmp, sizeof(tmp), "ice_candidate-%u-%u", media->unique_id, ci);
 			inner = parser->dict_add_dict_dup(root, tmp);
+			JSON_SET_SIMPLE_STR("foundation", &cand->foundation);
+			JSON_SET_SIMPLE("component", "%lu", (unsigned long) cand->component_id);
+			JSON_SET_SIMPLE_CSTR("transport",
+					cand->transport ? cand->transport->name : "");
+			JSON_SET_SIMPLE("priority", "%lu", (unsigned long) cand->priority);
+			JSON_SET_SIMPLE("type", "%u", cand->type);
+			JSON_SET_SIMPLE_STR("ufrag", &cand->ufrag);
+			JSON_SET_SIMPLE_CSTR("endpoint",
+					cand->endpoint.address.family
+					? endpoint_print_buf(&cand->endpoint) : "");
+			JSON_SET_SIMPLE_CSTR("related",
+					cand->related.address.family
+					? endpoint_print_buf(&cand->related) : "");
+		}
 
-			{
-				JSON_SET_SIMPLE_CSTR("pref_family", sfd->local_intf->logical->preferred_family->rfc_name);
-				JSON_SET_SIMPLE("localport","%u", sfd->socket.local.port);
-				JSON_SET_SIMPLE("fd", "%i", sfd->socket.fd);
-				JSON_SET_SIMPLE_STR("logical_intf", &sfd->local_intf->logical->name);
-				JSON_SET_SIMPLE("local_intf_uid","%u", sfd->local_intf->unique_id);
-				JSON_SET_SIMPLE("stream","%u", sfd->stream->unique_id);
+		snprintf(tmp, sizeof(tmp), "offered_payload_types-%u", media->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		redis_encode_codec_store(parser, inner, &media->offered_codecs);
 
-				json_update_crypto_params(parser, inner, "", &sfd->crypto.params);
-			}
-
-		} // --- for
-
-		for (__auto_type l = c->streams.head; l; l = l->next) {
-			struct packet_stream *ps = l->data;
+		IQUEUE_FOREACH(&media->streams, ps) {
+			if (!ps->media)
+				continue;
 
 			LOCK(&ps->lock);
 
-			snprintf(tmp, sizeof(tmp), "stream-%u", ps->unique_id);
-			inner = parser->dict_add_dict_dup(root, tmp);
+			inner = redis_encode_stream_basic(ps, parser, root);
 
-			{
-				JSON_SET_SIMPLE("media","%u",ps->media->unique_id);
-				JSON_SET_SIMPLE("sfd","%u",ps->selected_sfd ? ps->selected_sfd->unique_id : -1);
-				JSON_SET_SIMPLE("rtcp_sibling","%u",ps->rtcp_sibling ? ps->rtcp_sibling->unique_id : -1);
-				JSON_SET_SIMPLE("ps_flags", "%" PRIu64, atomic64_get_na(&ps->ps_flags));
-				JSON_SET_SIMPLE("component","%u",ps->component);
-				JSON_SET_SIMPLE_CSTR("endpoint",endpoint_print_buf(&ps->endpoint));
-				JSON_SET_SIMPLE_CSTR("advertised_endpoint",endpoint_print_buf(&ps->advertised_endpoint));
-				JSON_SET_SIMPLE("stats-packets","%" PRIu64, atomic64_get_na(&ps->stats_in->packets));
-				JSON_SET_SIMPLE("stats-bytes","%" PRIu64, atomic64_get_na(&ps->stats_in->bytes));
-				JSON_SET_SIMPLE("stats-errors","%" PRIu64, atomic64_get_na(&ps->stats_in->errors));
-
-				json_update_crypto_params(parser, inner, "", &ps->crypto.params);
-			}
-
-			snprintf(tmp, sizeof(tmp), "stream_sfds-%u", ps->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type k = ps->sfds.head; k; k = k->next) {
-				stream_fd *sfd = k->data;
-				JSON_ADD_LIST_STRING("%u", sfd->unique_id);
-			}
-
-			snprintf(tmp, sizeof(tmp), "rtp_sinks-%u", ps->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type k = ps->rtp_sinks.head; k; k = k->next) {
-				struct sink_handler *sh = k->data;
-				struct packet_stream *sink = sh->sink;
-				JSON_ADD_LIST_STRING("%u", sink->unique_id);
-			}
-
-			snprintf(tmp, sizeof(tmp), "rtcp_sinks-%u", ps->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type k = ps->rtcp_sinks.head; k; k = k->next) {
-				struct sink_handler *sh = k->data;
-				struct packet_stream *sink = sh->sink;
-				JSON_ADD_LIST_STRING("%u", sink->unique_id);
-			}
-		} // --- for streams.head
-
-		for (__auto_type l = c->monologues.head; l; l = l->next) {
-			struct call_monologue *ml = l->data;
-
-			snprintf(tmp, sizeof(tmp), "tag-%u", ml->unique_id);
-			inner = parser->dict_add_dict_dup(root, tmp);
-
-			{
-
-				JSON_SET_SIMPLE("created", "%" PRId64, ml->created_us);
-				JSON_SET_SIMPLE("deleted", "%" PRId64, ml->deleted_us);
-				JSON_SET_SIMPLE("block_dtmf", "%i", ml->block_dtmf);
-				JSON_SET_SIMPLE("ml_flags", "%" PRIu64, atomic64_get_na(&ml->ml_flags));
-				JSON_SET_SIMPLE_CSTR("desired_family", ml->desired_family ? ml->desired_family->rfc_name : "");
-				if (ml->logical_intf)
-					JSON_SET_SIMPLE_STR("logical_intf", &ml->logical_intf->name);
-
-				if (ml->tag.s)
-					JSON_SET_SIMPLE_STR("tag", &ml->tag);
-				if (ml->viabranch.s)
-					JSON_SET_SIMPLE_STR("via-branch", &ml->viabranch);
-				if (ml->label.s)
-					JSON_SET_SIMPLE_STR("label", &ml->label);
-				if (ml->metadata.s)
-					JSON_SET_SIMPLE_STR("metadata", &ml->metadata);
-
-				JSON_SET_SIMPLE_STR("sdp_session_name", &ml->sdp_session_name);
-				JSON_SET_SIMPLE_STR("sdp_session_timing", &ml->sdp_session_timing);
-
-				if (ml->sdp_orig_in.parsed) {
-					JSON_SET_SIMPLE_STR("sdp_orig_username", &ml->sdp_orig_in.username);
-					JSON_SET_SIMPLE_STR("sdp_orig_session_id", &ml->sdp_orig_in.session_id);
-					JSON_SET_SIMPLE("sdp_orig_version_num", "%llu", ml->sdp_orig_in.version_num);
-					JSON_SET_SIMPLE("sdp_orig_parsed", "%u", ml->sdp_orig_in.parsed);
-					JSON_SET_SIMPLE_STR("sdp_orig_address_network_type", &ml->sdp_orig_in.address.network_type);
-					JSON_SET_SIMPLE_STR("sdp_orig_address_address_type", &ml->sdp_orig_in.address.address_type);
-					JSON_SET_SIMPLE_STR("sdp_orig_address_address", &ml->sdp_orig_in.address.address);
-				}
-				if (ml->sdp_orig_out.parsed) {
-					JSON_SET_SIMPLE_STR("last_sdp_orig_username", &ml->sdp_orig_out.username);
-					JSON_SET_SIMPLE_STR("last_sdp_orig_session_id", &ml->sdp_orig_out.session_id);
-					JSON_SET_SIMPLE("last_sdp_orig_version_num", "%llu", ml->sdp_orig_out.version_num);
-					JSON_SET_SIMPLE("last_sdp_orig_parsed", "%u", ml->sdp_orig_out.parsed);
-					JSON_SET_SIMPLE_STR("last_sdp_orig_address_network_type", &ml->sdp_orig_out.address.network_type);
-					JSON_SET_SIMPLE_STR("last_sdp_orig_address_address_type", &ml->sdp_orig_out.address.address_type);
-					JSON_SET_SIMPLE_STR("last_sdp_orig_address_address", &ml->sdp_orig_out.address.address);
-				}
-
-				if (ml->sdp_session_bandwidth.as >= 0)
-					JSON_SET_SIMPLE("sdp_session_as", "%ld", ml->sdp_session_bandwidth.as);
-				if (ml->sdp_session_bandwidth.ct >= 0)
-					JSON_SET_SIMPLE("sdp_session_ct", "%ld", ml->sdp_session_bandwidth.ct);
-				if (ml->sdp_session_bandwidth.rr >= 0)
-					JSON_SET_SIMPLE("sdp_session_rr", "%ld", ml->sdp_session_bandwidth.rr);
-				if (ml->sdp_session_bandwidth.rs >= 0)
-					JSON_SET_SIMPLE("sdp_session_rs", "%ld", ml->sdp_session_bandwidth.rs);
-			}
-
-			GList *k = g_hash_table_get_values(ml->associated_tags);
-			snprintf(tmp, sizeof(tmp), "associated_tags-%u", ml->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (GList *m = k; m; m = m->next) {
-				struct call_monologue *ml2 = m->data;
-				JSON_ADD_LIST_STRING("%u", ml2->unique_id);
-			}
-
-			g_list_free(k);
-
-			snprintf(tmp, sizeof(tmp), "tag_aliases-%u", ml->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type alias = ml->tag_aliases.head; alias; alias = alias->next)
-				JSON_ADD_LIST_STRING(STR_FORMAT, STR_FMT(alias->data));
-
-			snprintf(tmp, sizeof(tmp), "medias-%u", ml->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (unsigned int j = 0; j < ml->medias->len; j++) {
-				struct call_media *media = ml->medias->pdata[j];
-				JSON_ADD_LIST_STRING("%u", media ? media->unique_id : -1);
-			}
-		} // --- for monologues.head
-
-		for (__auto_type l = c->medias.head; l; l = l->next) {
-			struct call_media *media = l->data;
-
-			if (!media)
-				continue;
-
-			/* store media subscriptions */
-			snprintf(tmp, sizeof(tmp), "media-subscriptions-%u", media->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-
-			IQUEUE_FOREACH(&media->media_subscriptions, ms) {
-				JSON_ADD_LIST_STRING("%u/%u/%u/%u/%u",
-						ms->media->unique_id,
-						ms->attrs.offer_answer,
-						ms->attrs.rtcp_only,
-						ms->attrs.egress,
-						ms->attrs.inject);
-			}
-
-			snprintf(tmp, sizeof(tmp), "media-%u", media->unique_id);
-			inner = parser->dict_add_dict_dup(root, tmp);
-
-			{
-				JSON_SET_SIMPLE("tag","%u", media->monologue->unique_id);
-				JSON_SET_SIMPLE("index","%u", media->index);
-				JSON_SET_SIMPLE_STR("type", &media->type);
-				if (media->format_str.s)
-					JSON_SET_SIMPLE_STR("format_str", &media->format_str);
-				if (media->media_id.s)
-					JSON_SET_SIMPLE_STR("media_id", &media->media_id);
-				JSON_SET_SIMPLE_CSTR("protocol", media->protocol ? media->protocol->name : "");
-				JSON_SET_SIMPLE_CSTR("desired_family", media->desired_family ? media->desired_family->rfc_name : "");
-				if (media->logical_intf)
-					JSON_SET_SIMPLE_STR("logical_intf", &media->logical_intf->name);
-				JSON_SET_SIMPLE("ptime","%i", media->ptime);
-				JSON_SET_SIMPLE("maxptime","%i", media->maxptime);
-				JSON_SET_SIMPLE("media_flags", "%" PRIu64, atomic64_get_na(&media->media_flags));
-
-				if (media->sdp_media_bandwidth.as >= 0)
-					JSON_SET_SIMPLE("bandwidth_as","%ld", media->sdp_media_bandwidth.as);
-				if (media->sdp_media_bandwidth.rr >= 0)
-					JSON_SET_SIMPLE("bandwidth_rr","%ld", media->sdp_media_bandwidth.rr);
-				if (media->sdp_media_bandwidth.rs >= 0)
-					JSON_SET_SIMPLE("bandwidth_rs","%ld", media->sdp_media_bandwidth.rs);
-
-				json_update_sdes_params(parser, inner, "media", media->unique_id, "sdes_in",
-						&media->sdes_in);
-				json_update_sdes_params(parser, inner, "media", media->unique_id, "sdes_out",
-						&media->sdes_out);
-				json_update_dtls_fingerprint(parser, inner, "media", media->unique_id, &media->fingerprint);
-			}
-
-			snprintf(tmp, sizeof(tmp), "streams-%u", media->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type m = media->streams.head; m; m = m->next) {
-				struct packet_stream *ps = m->data;
-				JSON_ADD_LIST_STRING("%u", ps->unique_id);
-			}
-
-			snprintf(tmp, sizeof(tmp), "maps-%u", media->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type m = media->endpoint_maps.head; m; m = m->next) {
-				struct endpoint_map *ep = m->data;
-				JSON_ADD_LIST_STRING("%u", ep->unique_id);
-			}
-
-			snprintf(tmp, sizeof(tmp), "payload_types-%u", media->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type m = media->codecs.codec_prefs.head; m; m = m->next) {
-				rtp_payload_type *pt = m->data;
-				JSON_ADD_LIST_STRING("%u/" STR_FORMAT "/%u/" STR_FORMAT "/%i/%i/"
-							STR_FORMAT "/" STR_FORMAT,
-						pt->payload_type, STR_FMT(&pt->encoding),
-						pt->clock_rate, STR_FMT(&pt->encoding_parameters),
-						pt->bitrate, pt->ptime, STR_FMT(&pt->format_parameters),
-						STR_FMT(&pt->codec_opts));
-			}
-
-			// SSRC table dump
-			// XXX needs fixing
-			LOCK(&media->ssrc_hash_in.lock);
-			snprintf(tmp, sizeof(tmp), "ssrc_table-%u", media->unique_id);
-			parser_arg list = parser->dict_add_list_dup(root, tmp);
-			for (GList *m = media->ssrc_hash_in.nq.head; m; m = m->next) {
-				struct ssrc_entry_call *se = m->data;
-				inner = parser->list_add_dict(list);
-
-				JSON_SET_SIMPLE("ssrc", "%" PRIu32, se->h.ssrc);
-				// XXX use function for in/out
-				JSON_SET_SIMPLE("in_srtp_index", "%u", atomic_get_na(&se->stats->ext_seq));
-				JSON_SET_SIMPLE("in_srtcp_index", "%u", atomic_get_na(&se->stats->rtcp_seq));
-				JSON_SET_SIMPLE("in_payload_type", "%i", se->tracker.most[0]);
-				//JSON_SET_SIMPLE("out_srtp_index", "%u", atomic_get_na(&se->output_ctx.stats->ext_seq));
-				//JSON_SET_SIMPLE("out_srtcp_index", "%u", atomic_get_na(&se->output_ctx.stats->rtcp_seq));
-				//JSON_SET_SIMPLE("out_payload_type", "%i", se->output_ctx.tracker.most[0]);
-				// XXX add rest of info
-			}
-		} // --- for medias.head
-
-		for (__auto_type l = c->endpoint_maps.head; l; l = l->next) {
-			struct endpoint_map *ep = l->data;
-
-			snprintf(tmp, sizeof(tmp), "map-%u", ep->unique_id);
-			inner = parser->dict_add_dict_dup(root, tmp);
-
-			{
-				JSON_SET_SIMPLE("wildcard","%i", ep->wildcard);
-				JSON_SET_SIMPLE("num_ports","%u", ep->num_ports);
-				JSON_SET_SIMPLE_CSTR("intf_preferred_family", ep->logical_intf->preferred_family->rfc_name);
-				JSON_SET_SIMPLE_STR("logical_intf", &ep->logical_intf->name);
-				JSON_SET_SIMPLE_CSTR("endpoint", endpoint_print_buf(&ep->endpoint));
-
-			}
-
-			snprintf(tmp, sizeof(tmp), "map_sfds-%u", ep->unique_id);
-			inner = parser->dict_add_list_dup(root, tmp);
-			for (__auto_type m = ep->intf_sfds.head; m; m = m->next) {
-				struct sfd_intf_list *il = m->data;
-				JSON_ADD_LIST_STRING("loc-%u", il->local_intf->unique_id);
-				for (__auto_type n = il->list.head; n; n = n->next) {
-					stream_fd *sfd = n->data;
-					JSON_ADD_LIST_STRING("%u", sfd->unique_id);
-				}
-			}
-		} // --- for c->endpoint_maps.head
-
+			JSON_SET_SIMPLE_CSTR("last_local_endpoint",
+					ps->last_local_endpoint.address.family
+					? endpoint_print_buf(&ps->last_local_endpoint) : "");
+			JSON_SET_SIMPLE("ep_detect_signal", "%" PRId64, ps->ep_detect_signal);
+			json_update_detected_endpoints(parser, inner, ps);
+		}
 	}
 
 	return parser->collapse(ctx, root, to_free);
 }
 
 
-void redis_update_onekey(call_t *c, struct redis *r) {
+static str redis_encode_json(ng_parser_ctx_t *ctx, call_t *c, void **to_free)
+{
+	char tmp[128];
+	const ng_parser_t *parser = ctx->parser;
+
+	parser_arg root = parser->dict(ctx);
+
+	parser_arg inner;
+
+	inner = parser->dict_add_dict(root, "json");
+	JSON_SET_SIMPLE("created","%" PRId64, c->created);
+	JSON_SET_SIMPLE("destroyed","%" PRId64, c->destroyed);
+	JSON_SET_SIMPLE("last_signal","%" PRId64, c->last_signal_us);
+	JSON_SET_SIMPLE("tos","%u", (int) c->tos);
+	JSON_SET_SIMPLE("deleted","%" PRId64, c->deleted_us);
+	JSON_SET_SIMPLE("num_sfds","%u", t_queue_get_length(&c->stream_fds));
+	JSON_SET_SIMPLE("num_streams","%u", t_queue_get_length(&c->streams));
+	JSON_SET_SIMPLE("num_medias","%u", t_queue_get_length(&c->medias));
+	JSON_SET_SIMPLE("num_tags","%u", t_queue_get_length(&c->monologues));
+	JSON_SET_SIMPLE("num_maps","%u", t_queue_get_length(&c->endpoint_maps));
+	JSON_SET_SIMPLE("ml_deleted","%" PRId64, c->ml_deleted_us);
+	JSON_SET_SIMPLE("redis_hosted_db","%u", c->redis_hosted_db);
+	JSON_SET_SIMPLE_STR("recording_metadata", &c->metadata);
+	JSON_SET_SIMPLE("block_dtmf","%i", c->block_dtmf);
+	JSON_SET_SIMPLE("call_flags", "%" PRIu64, atomic64_get_na(&c->call_flags));
+
+	if (c->created_from.len)
+		JSON_SET_SIMPLE_STR("created_from", &c->created_from);
+	if (c->recording_meta_prefix.len)
+		JSON_SET_SIMPLE_STR("recording_meta_prefix", &c->recording_meta_prefix);
+	if (c->recording_file.len)
+		JSON_SET_SIMPLE_STR("recording_file", &c->recording_file);
+	if (c->recording_path.len)
+		JSON_SET_SIMPLE_STR("recording_path", &c->recording_path);
+	if (c->recording_pattern.len)
+		JSON_SET_SIMPLE_STR("recording_pattern", &c->recording_pattern);
+	if (c->recording_random_tag.len)
+		JSON_SET_SIMPLE_STR("recording_random_tag", &c->recording_random_tag);
+
+	for (__auto_type l = c->stream_fds.head; l; l = l->next) {
+		stream_fd *sfd = l->data;
+
+		snprintf(tmp, sizeof(tmp), "sfd-%u", sfd->unique_id);
+		inner = parser->dict_add_dict_dup(root, tmp);
+
+		JSON_SET_SIMPLE_CSTR("pref_family", sfd->local_intf->logical->preferred_family->rfc_name);
+		JSON_SET_SIMPLE("localport","%u", sfd->socket.local.port);
+		JSON_SET_SIMPLE("fd", "%i", sfd->socket.fd);
+		JSON_SET_SIMPLE_STR("logical_intf", &sfd->local_intf->logical->name);
+		JSON_SET_SIMPLE("local_intf_uid","%u", sfd->local_intf->unique_id);
+		JSON_SET_SIMPLE("stream","%u", sfd->stream->unique_id);
+		JSON_SET_SIMPLE("confirmed", "%i", sfd->confirmed);
+
+		json_update_crypto_params(parser, inner, "", &sfd->crypto.params);
+
+	} // --- for
+
+	IQUEUE_FOREACH(&c->streams, ps) {
+		if (!ps->media)
+			continue;
+
+		LOCK(&ps->lock);
+
+		redis_encode_stream_basic(ps, parser, root);
+
+		snprintf(tmp, sizeof(tmp), "rtp_sinks-%u", ps->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (__auto_type k = ps->rtp_sinks.head; k; k = k->next) {
+			struct sink_handler *sh = k->data;
+			struct packet_stream *sink = sh->sink;
+			JSON_ADD_LIST_STRING("%u", sink->unique_id);
+		}
+
+		snprintf(tmp, sizeof(tmp), "rtcp_sinks-%u", ps->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (__auto_type k = ps->rtcp_sinks.head; k; k = k->next) {
+			struct sink_handler *sh = k->data;
+			struct packet_stream *sink = sh->sink;
+			JSON_ADD_LIST_STRING("%u", sink->unique_id);
+		}
+	} // --- for streams.head
+
+	IQUEUE_FOREACH(&c->monologues, ml) {
+		redis_encode_ml_basic(ml, parser, root);
+
+		if (ml->checkpoint) {
+			snprintf(tmp, sizeof(tmp), "checkpoint-%u", ml->unique_id);
+			inner = parser->dict_add_dict_dup(root, tmp);
+			JSON_SET_SIMPLE("pending", "%i", ml->checkpoint->pending ? 1 : 0);
+			if (ml->checkpoint->snapshot.len) {
+				/* nested as a string; heap buffer rather than a VLA, as escape() can
+				 * need up to 3x the input */
+				char *enc = g_malloc_n(ml->checkpoint->snapshot.len + 1, 3);
+				str encs = parser->escape(enc, ml->checkpoint->snapshot.s,
+						ml->checkpoint->snapshot.len);
+				parser->dict_add_str_dup(inner, "snapshot", &encs);
+				g_free(enc);
+			}
+		}
+
+		GList *k = g_hash_table_get_values(ml->associated_tags);
+		snprintf(tmp, sizeof(tmp), "associated_tags-%u", ml->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (GList *m = k; m; m = m->next) {
+			struct call_monologue *ml2 = m->data;
+			JSON_ADD_LIST_STRING("%u", ml2->unique_id);
+		}
+		g_list_free(k);
+
+		snprintf(tmp, sizeof(tmp), "tag_aliases-%u", ml->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (__auto_type alias = ml->tag_aliases.head; alias; alias = alias->next)
+			JSON_ADD_LIST_STRING(STR_FORMAT, STR_FMT(alias->data));
+	} // --- for monologues.head
+
+	IQUEUE_FOREACH(&c->medias, media) {
+		/* store media subscriptions */
+		snprintf(tmp, sizeof(tmp), "media-subscriptions-%u", media->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+
+		IQUEUE_FOREACH(&media->media_subscriptions, ms) {
+			JSON_ADD_LIST_STRING("%u/%u/%u/%u/%u",
+					ms->media->unique_id,
+					ms->attrs.offer_answer,
+					ms->attrs.rtcp_only,
+					ms->attrs.egress,
+					ms->attrs.inject);
+		}
+
+		redis_encode_media_basic(media, parser, root);
+
+		snprintf(tmp, sizeof(tmp), "streams-%u", media->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		IQUEUE_FOREACH(&media->streams, ps)
+			JSON_ADD_LIST_STRING("%u", ps->unique_id);
+
+		snprintf(tmp, sizeof(tmp), "maps-%u", media->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		IQUEUE_FOREACH(&media->endpoint_maps, ep)
+			JSON_ADD_LIST_STRING("%u", ep->unique_id);
+
+	} // --- for medias.head
+
+	IQUEUE_FOREACH(&c->endpoint_maps, ep) {
+		snprintf(tmp, sizeof(tmp), "map-%u", ep->unique_id);
+		inner = parser->dict_add_dict_dup(root, tmp);
+
+		{
+			JSON_SET_SIMPLE("wildcard","%i", ep->wildcard);
+			JSON_SET_SIMPLE("num_ports","%u", ep->num_ports);
+			JSON_SET_SIMPLE_CSTR("intf_preferred_family", ep->logical_intf->preferred_family->rfc_name);
+			JSON_SET_SIMPLE_STR("logical_intf", &ep->logical_intf->name);
+			JSON_SET_SIMPLE_CSTR("endpoint", endpoint_print_buf(&ep->endpoint));
+
+		}
+
+		snprintf(tmp, sizeof(tmp), "map_sfds-%u", ep->unique_id);
+		inner = parser->dict_add_list_dup(root, tmp);
+		for (__auto_type m = ep->intf_sfds.head; m; m = m->next) {
+			struct sfd_intf_list *il = m->data;
+			JSON_ADD_LIST_STRING("loc-%u", il->local_intf->unique_id);
+			for (__auto_type n = il->list.head; n; n = n->next) {
+				stream_fd *sfd = n->data;
+				JSON_ADD_LIST_STRING("%u", sfd->unique_id);
+			}
+		}
+	}
+
+	return parser->collapse(ctx, root, to_free);
+}
+
+
+str redis_snapshot_encode(call_t *c, struct call_monologue *ml) {
+	ng_parser_ctx_t ctx;
+	arena_t bbuf;
+	// never leaves the daemon, so the format is ours to pick
+	ng_parser_native.init(&ctx, &bbuf);
+
+	void *to_free = NULL;
+	str encoded = redis_encode_json_ml(&ctx, c, &to_free, ml);
+	str out = STR_NULL;
+	if (encoded.len)
+		out = str_dup_str(&encoded);
+
+	g_free(to_free);
+	arena_free(ctx.buffer);
+	return out;
+}
+
+void redis_snapshot_free(str *snap) {
+	str_free_dup(snap);
+}
+
+static stream_fd *snapshot_find_sfd(call_t *c, unsigned int id) {
+	for (__auto_type l = c->stream_fds.head; l; l = l->next) {
+		stream_fd *sfd = l->data;
+		if (sfd->unique_id == id)
+			return sfd;
+	}
+	return NULL;
+}
+
+static struct endpoint_map *snapshot_find_map(call_t *c, unsigned int id) {
+	IQUEUE_FOREACH(&c->endpoint_maps, map) {
+		if (map->unique_id == id)
+			return map;
+	}
+	return NULL;
+}
+
+struct snapshot_sfd_iter {
+	call_t *call;
+	stream_fd_q *out;
+};
+
+static const char *snapshot_sfd_iter(str *val, unsigned int idx, helper_arg arg) {
+	struct snapshot_sfd_iter *args = arg.generic;
+	str *sid = redis_parser->unescape(val->s, val->len);
+	int id = str_to_i(sid, -1);
+	g_free(sid);
+	if (id < 0)
+		return NULL;
+	stream_fd *sfd = snapshot_find_sfd(args->call, (unsigned int) id);
+	if (!sfd)
+		return NULL;
+	stream_fd_inc(sfd);
+	t_queue_push_tail(args->out, sfd);
+	return NULL;
+}
+
+static void snapshot_apply_stream(call_t *c, struct packet_stream *ps,
+		const struct redis_hash *rh, parser_arg root)
+{
+	int64_t iv;
+	str s;
+
+	dtls_shutdown(ps);
+
+	int64_t sfd_id = -1;
+	redis_hash_get_int64_t(&sfd_id, rh, "sfd");
+	/* a socket that no longer exists, or was never bound here after a takeover:
+	 * keep the live binding, as restoring an unbound one would silence the call */
+	stream_fd *want_sfd = sfd_id >= 0 ? snapshot_find_sfd(c, (unsigned int) sfd_id) : NULL;
+	bool live_is_usable = ps->selected_sfd && ps->selected_sfd->socket.local.port;
+	bool want_is_usable = want_sfd && want_sfd->socket.local.port;
+
+	if (want_is_usable && want_sfd != ps->selected_sfd) {
+		char lkey[64];
+		snprintf(lkey, sizeof(lkey), "stream_sfds-%u", ps->unique_id);
+		parser_arg list = redis_parser->dict_get_expect(root, lkey, BENCODE_LIST);
+		stream_fd_q restored = TYPED_GQUEUE_INIT;
+		if (list.gen) {
+			struct snapshot_sfd_iter args = { .call = c, .out = &restored };
+			redis_parser->list_iter(redis_parser, list, snapshot_sfd_iter, NULL, &args);
+		}
+		if (!restored.length) {
+			stream_fd_inc(want_sfd);
+			t_queue_push_tail(&restored, want_sfd);
+		}
+		t_queue_clear_full(&ps->sfds, stream_fd_dec);
+		ps->sfds = restored;
+		ps->selected_sfd = want_sfd;
+	}
+	else if (!live_is_usable && want_sfd) {
+		ps->selected_sfd = want_sfd;
+	}
+
+	// propagated rather than ignored, so a malformed snapshot isn't applied piecemeal
+	if (redis_decode_stream_fields(ps, rh))
+		return;
+	if (!redis_hash_get_str(&s, rh, "last_local_endpoint") && s.len)
+		redis_hash_get_endpoint(&ps->last_local_endpoint, rh, "last_local_endpoint");
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(ps->detected_endpoints); i++) {
+		/* an absent endpoint is an empty string, which would parse as 0.0.0.0:0 */
+		if (!redis_hash_get_str_f(&s, rh, "detected_endpoint-%u", i) && s.len)
+			redis_hash_get_endpoint_f(&ps->detected_endpoints[i], rh,
+					"detected_endpoint-%u", i);
+		else
+			ZERO(ps->detected_endpoints[i]);
+	}
+
+	if (!redis_hash_get_int64_t(&iv, rh, "ep_detect_signal"))
+		ps->ep_detect_signal = iv;
+
+	/* only recorded when a suite is in use, so an absent one means the rejected
+	 * offer's context has to go, or a plain-RTP media keeps SRTP configured */
+	if (redis_hash_get_str(&s, rh, "-crypto_suite"))
+		crypto_reset(&ps->crypto);
+}
+
+static void snapshot_apply_media_crypto(struct call_media *m, const struct redis_hash *rh) {
+	str s;
+
+	/* cleared first: the fingerprint decoder reports absence as success, and SDES appends */
+	crypto_params_sdes_queue_clear(&m->sdes_in);
+	crypto_params_sdes_queue_clear(&m->sdes_out);
+	redis_decode_sdes_params(&m->sdes_in, rh, "sdes_in");
+	redis_decode_sdes_params(&m->sdes_out, rh, "sdes_out");
+
+	if (!redis_hash_get_str(&s, rh, "hash_func"))
+		redis_decode_dtls_fingerprint(&m->fingerprint, rh);
+	else
+		ZERO(m->fingerprint);
+}
+
+static void snapshot_apply_media_codecs(struct call_media *m, parser_arg root) {
+	static const struct {
+		const char *key;
+		size_t offset;
+	} stores[] = {
+		{ "payload_types-%u",         G_STRUCT_OFFSET(struct call_media, codecs) },
+		{ "offered_payload_types-%u", G_STRUCT_OFFSET(struct call_media, offered_codecs) },
+	};
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(stores); i++) {
+		char key[64];
+		snprintf(key, sizeof(key), stores[i].key, m->unique_id);
+		parser_arg list = redis_parser->dict_get_expect(root, key, BENCODE_LIST);
+		if (!list.gen)
+			continue;
+		struct codec_store *cs = &G_STRUCT_MEMBER(struct codec_store, m, stores[i].offset);
+		codec_store_cleanup(cs);
+		codec_store_init(cs, m);
+		redis_decode_codec_store(redis_parser, list, cs);
+	}
+
+	codec_handlers_free(m);
+}
+
+static void snapshot_apply_media_ice(struct call_media *m, const struct redis_hash *rh,
+		parser_arg root)
+{
+	str s;
+	int64_t iv;
+
+	/* not rewound: applying the offer already reset the agent, so restoring the
+	 * accepted credentials lets connectivity checks rebuild the state */
+	int64_t had_ice = 0;
+	redis_hash_get_int64_t(&had_ice, rh, "had_ice");
+	if (!had_ice) {
+		ice_candidates_free(&m->ice_candidates);
+		ice_shutdown(&m->ice_agent);
+		return;
+	}
+
+	/* The agent keeps these, so they must outlive the hash they are read from. */
+	str ufrag[2] = {STR_NULL, STR_NULL}, pwd[2] = {STR_NULL, STR_NULL};
+	static const char *const ice_keys[4] = {
+		"ice_ufrag_local", "ice_ufrag_remote", "ice_pwd_local", "ice_pwd_remote",
+	};
+	str *ice_vals[4] = { &ufrag[0], &ufrag[1], &pwd[0], &pwd[1] };
+	for (unsigned int i = 0; i < G_N_ELEMENTS(ice_keys); i++) {
+		str raw;
+		if (!redis_hash_get_str(&raw, rh, ice_keys[i]))
+			*ice_vals[i] = call_str_cpy(&raw);
+	}
+
+	candidate_q cands = TYPED_GQUEUE_INIT;
+	int64_t num_cands = 0;
+	redis_hash_get_int64_t(&num_cands, rh, "num_ice_candidates");
+	for (int64_t i = 0; i < num_cands; i++) {
+		char ckey[64];
+		snprintf(ckey, sizeof(ckey), "ice_candidate-%u-%lld", m->unique_id, (long long) i);
+		struct redis_hash ch;
+		if (json_get_hash(&ch, ckey, -1, root))
+			continue;
+		struct ice_candidate *cand = g_new0(__typeof(*cand), 1);
+		if (!redis_hash_get_str(&s, &ch, "foundation"))
+			cand->foundation = call_str_cpy(&s);
+		if (!redis_hash_get_str(&s, &ch, "ufrag"))
+			cand->ufrag = call_str_cpy(&s);
+		if (!redis_hash_get_str(&s, &ch, "transport"))
+			cand->transport = get_socket_type(&s);
+		if (!redis_hash_get_int64_t(&iv, &ch, "component"))
+			cand->component_id = iv;
+		if (!redis_hash_get_int64_t(&iv, &ch, "priority"))
+			cand->priority = iv;
+		if (!redis_hash_get_int64_t(&iv, &ch, "type"))
+			cand->type = iv;
+		/* an absent endpoint is an empty string; parsing it would yield 0.0.0.0:0 */
+		if (!redis_hash_get_str(&s, &ch, "endpoint") && s.len)
+			redis_hash_get_endpoint(&cand->endpoint, &ch, "endpoint");
+		if (!redis_hash_get_str(&s, &ch, "related") && s.len)
+			redis_hash_get_endpoint(&cand->related, &ch, "related");
+		t_queue_push_tail(&cands, cand);
+		redis_hash_destroy(&ch);
+	}
+
+	/* the media keeps its own list too: it's what the record and any regenerated
+	 * SDP are built from, so restoring only the agent loses them */
+	ice_candidates_free(&m->ice_candidates);
+	for (__auto_type l = cands.head; l; l = l->next) {
+		struct ice_candidate *copy = g_new0(__typeof(*copy), 1);
+		*copy = *(struct ice_candidate *) l->data;
+		t_queue_push_tail(&m->ice_candidates, copy);
+	}
+	ice_agent_init(&m->ice_agent, m);
+	ice_rollback(m->ice_agent, ufrag, pwd, &cands);
+	ice_candidates_free(&cands);
+}
+
+static void snapshot_apply_media(call_t *c, struct call_media *m,
+		const struct redis_hash *rh, parser_arg root)
+{
+	int64_t iv;
+	str s;
+
+	if (redis_decode_media_fields(m, rh))
+		return;
+
+	// assigned unconditionally: these are written only when set, so an absent key
+	// means the rejected offer put it there and it has to go
+	memory_arena_str_cpy_free(&m->protocol_str, !redis_hash_get_str(&s, rh, "protocol") ? &s : NULL);
+	memory_arena_str_cpy_free(&m->tls_id, !redis_hash_get_str(&s, rh, "tls_id") ? &s : NULL);
+	m->fp_hash_func = !redis_hash_get_str(&s, rh, "preferred_hash_func")
+			? dtls_find_hash_func(&s) : NULL;
+	m->endpoint_map = !redis_hash_get_int64_t(&iv, rh, "endpoint_map")
+			? snapshot_find_map(c, (unsigned int) iv) : NULL;
+	m->sdp_media_bandwidth.ct = !redis_hash_get_int64_t(&iv, rh, "bandwidth_ct") ? iv : -1;
+	m->sdp_media_bandwidth.tias = !redis_hash_get_int64_t(&iv, rh, "bandwidth_tias") ? iv : -1;
+
+	// a media always has one, so fall back to the default rather than to nothing
+	if (redis_hash_get_str(&s, rh, "logical_intf")
+			|| !(m->logical_intf = get_logical_interface(&s, m->desired_family, 0)))
+		m->logical_intf = get_logical_interface(NULL, m->desired_family, 0);
+
+	if (!redis_hash_get_int64_t(&iv, rh, "media_flags"))
+		atomic64_set_na(&m->media_flags, (uint64_t) iv);
+
+	snapshot_apply_media_crypto(m, rh);
+
+	snapshot_apply_media_codecs(m, root);
+
+	snapshot_apply_media_ice(m, rh, root);
+}
+
+static void snapshot_apply_monologue(struct call_monologue *ml, const struct redis_hash *rh) {
+	int64_t iv;
+	str s;
+
+	redis_decode_monologue_sdp(ml, rh);
+
+	if (!redis_hash_get_str(&s, rh, "desired_family"))
+		ml->desired_family = get_socket_family_rfc(&s);
+	if (!redis_hash_get_str(&s, rh, "logical_intf")
+			&& !(ml->logical_intf = get_logical_interface(&s, ml->desired_family, 0)))
+		ml->logical_intf = get_logical_interface(NULL, ml->desired_family, 0);
+	if (!redis_hash_get_int64_t(&iv, rh, "ml_flags"))
+		atomic64_set_na(&ml->ml_flags, (uint64_t) iv);
+	if (ml->last_out_sdp)
+		g_string_free(ml->last_out_sdp, TRUE);
+	ml->last_out_sdp = !redis_hash_get_str(&s, rh, "last_out_sdp")
+		? g_string_new_len(s.s, s.len) : NULL;
+}
+
+static const char *snapshot_count_iter(str *val, unsigned int idx, helper_arg arg) {
+	unsigned int *n = arg.generic;
+	(*n)++;
+	return NULL;
+}
+
+static unsigned int snapshot_medias_len(struct call_monologue *ml, parser_arg root) {
+	char key[64];
+	snprintf(key, sizeof(key), "medias-%u", ml->unique_id);
+	parser_arg list = redis_parser->dict_get_expect(root, key, BENCODE_LIST);
+	if (!list.gen)
+		return ml->medias->len;
+	unsigned int n = 0;
+	redis_parser->list_iter(redis_parser, list, snapshot_count_iter, NULL, &n);
+	return n;
+}
+
+static void snapshot_apply_medias(call_t *c, struct call_monologue *ml, parser_arg root) {
+	for (unsigned int j = 0; j < ml->medias->len; j++) {
+		struct call_media *m = ml->medias->pdata[j];
+		struct redis_hash rh;
+		if (!m || json_get_hash(&rh, "media", m->unique_id, root))
+			continue;
+		snapshot_apply_media(c, m, &rh, root);
+		redis_hash_destroy(&rh);
+	}
+}
+
+static void snapshot_apply_monologues(struct call_monologue *ml, parser_arg root) {
+	struct redis_hash rh;
+	if (!json_get_hash(&rh, "tag", ml->unique_id, root)) {
+		snapshot_apply_monologue(ml, &rh);
+		redis_hash_destroy(&rh);
+	}
+	unsigned int keep = snapshot_medias_len(ml, root);
+	for (unsigned int j = keep; j < ml->medias->len; j++)
+		call_media_stop(ml->medias->pdata[j]);
+	if (keep < ml->medias->len)
+		t_ptr_array_set_size(ml->medias, keep);
+}
+
+static void snapshot_apply_streams(call_t *c, struct call_monologue *ml, parser_arg root) {
+	for (unsigned int j = 0; j < ml->medias->len; j++) {
+		struct call_media *m = ml->medias->pdata[j];
+		if (!m)
+			continue;
+		IQUEUE_FOREACH(&m->streams, ps) {
+			struct redis_hash rh;
+			if (json_get_hash(&rh, "stream", ps->unique_id, root))
+				continue;
+			snapshot_apply_stream(c, ps, &rh, root);
+			redis_hash_destroy(&rh);
+			__init_stream(ps);
+		}
+	}
+}
+
+bool redis_snapshot_apply(call_t *c, struct call_monologue *a, struct call_monologue *b) {
+	struct call_monologue *mls[2] = { a, b };
+	struct redis_parsed_record parsed[2] = {0};
+	parser_arg root[2] = {0};
+	bool live[2] = { false, false };
+	bool ok = false;
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		struct call_monologue *ml = mls[i];
+		if (!ml || !ml->checkpoint || !ml->checkpoint->pending)
+			continue;
+		if (!ml->checkpoint->snapshot.len)
+			continue;
+		if (redis_parse_record(&ml->checkpoint->snapshot, &root[i], &parsed[i]))
+			goto out;
+		live[i] = true;
+	}
+
+	if (!live[0] && !live[1])
+		goto out;
+
+	// order matters: monologues need the medias, subscriptions need the
+	// monologues, and initialising the streams needs both
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (!live[i])
+			continue;
+		redis_parser = parsed[i].parser;
+		snapshot_apply_medias(c, mls[i], root[i]);
+	}
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (!live[i])
+			continue;
+		redis_parser = parsed[i].parser;
+		snapshot_apply_monologues(mls[i], root[i]);
+	}
+
+	update_init_monologue_subscribers(a, OP_OFFER);
+	update_init_monologue_subscribers(b, OP_ANSWER);
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (!live[i])
+			continue;
+		redis_parser = parsed[i].parser;
+		snapshot_apply_streams(c, mls[i], root[i]);
+	}
+
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++) {
+		if (!live[i])
+			continue;
+		redis_snapshot_free(&mls[i]->checkpoint->snapshot);
+		mls[i]->checkpoint->pending = false;
+	}
+	ok = true;
+
+out:
+	for (unsigned int i = 0; i < G_N_ELEMENTS(mls); i++)
+		redis_parsed_record_free(&parsed[i]);
+	return ok;
+}
+
+
+/* still in the call table, so not destroyed: its deletion has not started */
+static bool redis_call_live(call_t *c) {
+	rwlock_lock_r(&rtpe_callhash_lock);
+	bool live = t_hash_table_lookup(rtpe_callhash, &c->callid) == c;
+	rwlock_unlock_r(&rtpe_callhash_lock);
+	return live;
+}
+
+/* called with r->lock held: a call created with this ID, other than c, is in
+ * the call table, so the key is its own. If it was never written, it takes
+ * the key's DB, so that its own deletion deletes the key. */
+static bool redis_key_taken(const str *callid, call_t *c, int db) {
+	rwlock_lock_r(&rtpe_callhash_lock);
+	call_t *o = t_hash_table_lookup(rtpe_callhash, callid);
+	bool taken = o && o != c && !str_cmp_str(&o->callid, callid);
+	if (taken && o->redis_hosted_db < 0)
+		o->redis_hosted_db = db;
+	rwlock_unlock_r(&rtpe_callhash_lock);
+	return taken;
+}
+
+/* called with r->lock held: 1 if written, 0 if there was nothing to write,
+ * -1 if the call is to be written again (it is then marked for
+ * --redis-repair-writes) */
+static int redis_write_call(call_t *c, struct redis *r) {
 	unsigned int redis_expires_s;
+	unsigned int released = r->released;
 
-	if (!r)
-		return;
-	if (IS_FOREIGN_CALL(c))
-		return;
-
-	LOCK(&r->lock);
 	// coverity[sleep : FALSE]
-	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED)
-		return;
+	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED) {
+		// not if destroyed meanwhile: its deletion has dealt with its key
+		if (r->released == released || redis_call_live(c))
+			redis_repair_mark(c);
+		return -1;
+	}
+	// not destroyed while redis_check_conn() let go of the lock (a reconnect)
+	if (r->released != released && !redis_call_live(c))
+		return 0;
 
 	atomic64_set_na(&c->last_redis_update_us, rtpe_now);
 
 	rwlock_lock_r(&c->master_lock);
+
+	if (IS_FOREIGN_CALL(c)) {
+		rwlock_unlock_r(&c->master_lock);
+		return 0;
+	}
 
 	redis_expires_s = rtpe_config.redis_expires_secs;
 
@@ -2859,31 +4052,57 @@ void redis_update_onekey(call_t *c, struct redis *r) {
 	}
 
 	ng_parser_ctx_t ctx;
-	bencode_buffer_t bbuf;
+	arena_t bbuf;
 	redis_format_parsers[rtpe_config.redis_format]->init(&ctx, &bbuf);
 
 	void *to_free = NULL;
 	str result = redis_encode_json(&ctx, c, &to_free);
-	if (!result.len)
+	int consume_ret = 0;
+	// nothing to write if the encoding failed: the connection is fine
+	if (result.len) {
+		redis_pipe(r, "SET " PB " " PB " EX %i", PBSTR(&c->callid), PBSTR(&result), redis_expires_s);
+		consume_ret = redis_consume(r);
+	}
+
+	g_free(to_free);
+	arena_free(ctx.buffer);
+
+	if (consume_ret < 0)
 		goto err;
-
-	redis_pipe(r, "SET " PB " " PB " EX %i", PBSTR(&c->callid), PBSTR(&result), redis_expires_s);
-
-	redis_consume(r);
+	if (consume_ret > 0)
+		redis_repair_mark(c);
+	else if (result.len)
+		redis_repair_done(c);
 
 	rwlock_unlock_r(&c->master_lock);
 
-	g_free(to_free);
-	bencode_buffer_free(ctx.buffer);
-
-	return;
+	if (consume_ret)
+		return -1;
+	return result.len ? 1 : 0;
 err:
+	redis_repair_mark(c);
 	if (r->ctx && r->ctx->err)
 		rlog(LOG_ERR, "Redis error: %s", r->ctx->errstr);
 	redisFree(r->ctx);
 	r->ctx = NULL;
 
 	rwlock_unlock_r(&c->master_lock);
+	return -1;
+}
+
+void redis_update_onekey(call_t *c, struct redis *r) {
+	if (!r)
+		return;
+	if (IS_FOREIGN_CALL(c))
+		return;
+
+	redis_lock_waiters_add(r, 1);	// the repair pass lets this go first
+	LOCK(&r->lock);
+	redis_lock_waiters_add(r, -1);
+	// not a call destroyed while this waited (a timer can hold one)
+	if (!redis_call_live(c))
+		return;
+	redis_write_call(c, r);
 }
 
 /* must be called lock-free */
@@ -2894,10 +4113,10 @@ static void redis_do_delete(call_t *c, struct redis *r) {
 	if (!r)
 		return;
 
-	if (c->redis_hosted_db < 0)
-		return;
-
 	if (delete_async) {
+		redis_repair_done(c);	// the DEL is queued
+		if (c->redis_hosted_db < 0)
+			return;
 		LOCK(&r->async_lock);
 		rwlock_lock_r(&c->master_lock);
 		redis_delete_async_call_json(c, r);
@@ -2905,21 +4124,53 @@ static void redis_do_delete(call_t *c, struct redis *r) {
 		return;
 	}
 
+	redis_lock_waiters_add(r, 1);	// the repair pass lets this go first
 	LOCK(&r->lock);
-	// coverity[sleep : FALSE]
-	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED)
+	redis_lock_waiters_add(r, -1);
+	// never written: nothing to delete. Decided under the lock, so that a
+	// write of the call already under way comes first and is deleted.
+	if (c->redis_hosted_db < 0) {
+		redis_repair_done(c);	// a skipped write: no DEL either
 		return;
+	}
+	if (IS_OWN_CALL(c))
+		redis_resync_note_del(&c->callid, c->redis_hosted_db);
+	// a reconnect made by another thread is waited for until it ends, as
+	// when it held the lock: skipped, the DEL would leave the key behind
+	while (r->reconnecting)
+		cond_wait(&r->reconnect_cond, &r->lock);
+	// coverity[sleep : FALSE]
+	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED) {
+		if (IS_OWN_CALL(c))
+			redis_repair_mark_del(&c->callid, c->redis_hosted_db, c);
+		return;
+	}
+	// a new call with the same ID owns the key now
+	if (redis_key_taken(&c->callid, c, c->redis_hosted_db)) {
+		redis_repair_done(c);
+		return;
+	}
 	rwlock_lock_r(&c->master_lock);
 
 	if (redis_select_db(r, c->redis_hosted_db))
 		goto err;
 
-	redis_delete_call_json(c, r);
+	int del_ret = redis_delete_call_json(c, r);
+	if (del_ret < 0)
+		goto err;
+	if (IS_OWN_CALL(c)) {
+		if (del_ret > 0)
+			redis_repair_mark_del(&c->callid, c->redis_hosted_db, c);
+		else
+			redis_repair_done(c);
+	}
 
 	rwlock_unlock_r(&c->master_lock);
 	return;
 
 err:
+	if (IS_OWN_CALL(c))
+		redis_repair_mark_del(&c->callid, c->redis_hosted_db, c);
 	if (r->ctx && r->ctx->err)
 		rlog(LOG_ERR, "Redis error: %s", r->ctx->errstr);
 	redisFree(r->ctx);
@@ -2930,8 +4181,10 @@ err:
 
 /* must be called lock-free */
 void redis_delete(call_t *c, struct redis *r) {
-	if (IS_FOREIGN_CALL(c))
+	if (IS_FOREIGN_CALL(c)) {
+		redis_repair_done(c);	// marked while it was own
 		return;
+	}
 
 	redis_do_delete(c, r);
 }
@@ -2949,4 +4202,396 @@ void redis_wipe(struct redis *r) {
 	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED)
 		return;
 	redisCommandNR(r->ctx, "DEL calls");
+}
+
+
+
+/* --redis-repair-writes: own calls whose last write (SET or DEL) was not
+ * stored, by call ID. A call still in the call table is held; a key whose
+ * call is gone is kept by ID only (a deleted call keeps its memory until its
+ * last reference is dropped).
+ *
+ * Lock order: r->lock, then c->master_lock or rtpe_callhash_lock, then
+ * redis_repair_lock, under which no other lock is taken. redis_resync_lock
+ * is taken alone or under r->lock, with nothing under it. The resync's walk
+ * over the calls takes, for one call at a time, the call iterator's lock,
+ * then rtpe_callhash_lock, then redis_repair_lock, never r->lock. */
+struct redis_repair_entry {
+	str		*id;	/* the key: &call->callid, or a copy */
+	call_t		*call;	/* held, or NULL once the call is gone */
+	int		db;	/* DB of a gone call's key */
+};
+
+static void redis_repair_entry_free(struct redis_repair_entry *e) {
+	if (e->call) {
+		// The last reference frees the call, which leaves this thread
+		// without a memory arena (as a merge does): keep the caller's. It
+		// is never the freed call's: whoever set it holds that call.
+		__auto_type arena = memory_arena;
+		obj_put(e->call);
+		memory_arena = arena;
+	}
+	else
+		str_free(e->id);
+	g_free(e);
+}
+
+TYPED_GHASHTABLE(redis_repair_ht, str, struct redis_repair_entry, str_hash, str_equal, NULL,
+		redis_repair_entry_free)
+
+static mutex_t redis_repair_lock = MUTEX_STATIC_INIT;
+static cond_t redis_repair_cond = COND_STATIC_INIT;
+static redis_repair_ht redis_repair_pending;
+static unsigned int redis_repair_overflow;
+
+static bool redis_repair_enabled(void) {
+	return rtpe_config.redis_repair_writes || rtpe_config.redis_resync_on_master_change;
+}
+
+/* called with redis_repair_lock held: the entry for a new key, unless the
+ * table is full */
+static bool redis_repair_room(void) {
+	if (t_hash_table_size(redis_repair_pending) < 100000)
+		return true;
+	redis_repair_overflow++;
+	return false;
+}
+
+/* a call in the call table, whose SET is to be repaired. It supersedes an
+ * older DEL of its ID: if it was never written, it takes that key over, as
+ * in redis_key_taken() (with r->lock held: the resync marks only calls
+ * written before). */
+static void redis_repair_mark(call_t *c) {
+	if (!redis_repair_enabled())
+		return;
+	struct redis_repair_entry *old = NULL;
+	{
+		LOCK(&redis_repair_lock);
+		struct redis_repair_entry *e = t_hash_table_lookup(redis_repair_pending, &c->callid);
+		if (e && e->call == c)
+			return;
+		if (e)
+			t_hash_table_steal_extended(redis_repair_pending, &c->callid, NULL, &old);
+		else if (!redis_repair_room())
+			return;
+		if (old && !old->call && c->redis_hosted_db < 0)
+			c->redis_hosted_db = old->db;
+		e = g_new(__typeof(*e), 1);
+		*e = (__typeof(*e)) { .id = &c->callid, .call = obj_get(c), .db = -1 };
+		t_hash_table_insert(redis_repair_pending, e->id, e);
+		cond_signal(&redis_repair_cond);
+	}
+	// outside the lock: the last reference to a call gone without a deletion
+	if (old)
+		redis_repair_entry_free(old);
+}
+
+/* called with r->lock held: the DEL of a key whose call is gone (deleted is
+ * that call, or NULL), unless a call that has the ID now has a SET to
+ * repair, which supersedes it; that call takes the key over if it was never
+ * written */
+static void redis_repair_mark_del(const str *callid, int db, call_t *deleted) {
+	if (!redis_repair_enabled() || db < 0)
+		return;
+	LOCK(&redis_repair_lock);
+	struct redis_repair_entry *e = t_hash_table_lookup(redis_repair_pending, callid);
+	if (e && e->call && e->call != deleted) {
+		if (e->call->redis_hosted_db < 0)
+			e->call->redis_hosted_db = db;
+		return;
+	}
+	if (e && !e->call) {
+		e->db = db;
+		cond_signal(&redis_repair_cond);
+		return;
+	}
+	if (e)
+		t_hash_table_remove(redis_repair_pending, e->id);
+	else if (!redis_repair_room())
+		return;
+	e = g_new(__typeof(*e), 1);
+	*e = (__typeof(*e)) { .id = str_dup(callid), .call = NULL, .db = db };
+	t_hash_table_insert(redis_repair_pending, e->id, e);
+	cond_signal(&redis_repair_cond);
+}
+
+/* counts the signalling threads waiting for r->lock (see redis_repair_give_way()) */
+static void redis_lock_waiters_add(struct redis *r, int n) {
+	if (!redis_repair_enabled())
+		return;
+	atomic64_add(&r->lock_waiters, n);
+	if (n < 0)
+		cond_signal(&r->lock_waiters_cond);
+}
+
+/* the call's write was stored, or it has none to make: nothing to repair for
+ * its ID, unless another call that has it now has a SET to repair */
+static void redis_repair_done(call_t *c) {
+	if (!redis_repair_enabled())
+		return;
+	LOCK(&redis_repair_lock);
+	struct redis_repair_entry *e = t_hash_table_lookup(redis_repair_pending, &c->callid);
+	if (e && (!e->call || e->call == c))
+		t_hash_table_remove(redis_repair_pending, &c->callid);
+}
+
+/* called with r->lock held: waiting signalling writes go first, for 100 ms at most */
+static void redis_repair_give_way(struct redis *r) {
+	int64_t until = now_us() + 100000;
+	while (atomic64_get(&r->lock_waiters) && now_us() < until)
+		cond_timedwait(&r->lock_waiters_cond, &r->lock, until);
+}
+
+/* unless a new call has the ID, which is in the call table before its first
+ * write */
+static int redis_repair_del(struct redis *r, const str *callid, int db) {
+	LOCK(&r->lock);
+	redis_repair_give_way(r);
+	if (redis_key_taken(callid, NULL, db))
+		return 0;
+	unsigned int released = r->released;
+	// coverity[sleep : FALSE]
+	if (redis_check_conn(r) == REDIS_STATE_DISCONNECTED)
+		goto fail;
+	// or since, while redis_check_conn() let go of the lock
+	if (r->released != released && redis_key_taken(callid, NULL, db))
+		return 0;
+	if (redis_select_db(r, db))
+		goto drop;
+	redis_pipe(r, "DEL " PB, PBSTR(callid));
+	int ret = redis_consume(r);
+	if (ret < 0)
+		goto drop;
+	if (ret > 0)
+		goto fail;
+	return 1;
+
+drop:
+	if (r->ctx && r->ctx->err)
+		rlog(LOG_ERR, "Redis error: %s", r->ctx->errstr);
+	redisFree(r->ctx);
+	r->ctx = NULL;
+fail:
+	redis_repair_mark_del(callid, db, NULL);
+	return -1;
+}
+
+/* 1 if written, 0 if there was nothing to write, -1 if to be tried again */
+static int redis_repair_one(struct redis *r, struct redis_repair_entry *e) {
+	if (e->call) {
+		LOCK(&r->lock);
+		redis_repair_give_way(r);
+		// deleted since it was marked: its deletion took care of its key
+		if (!redis_call_live(e->call) || !IS_OWN_CALL(e->call))
+			return 0;
+		return redis_write_call(e->call, r);
+	}
+	return redis_repair_del(r, e->id, e->db);
+}
+
+/* --redis-resync-on-master-change: own calls and recent own DELs are queued
+ * for the repair pass when the master's replication ID changes */
+struct redis_resync_del {
+	char		*callid;
+	int		db;
+	int64_t		when;
+};
+
+static mutex_t redis_resync_lock = MUTEX_STATIC_INIT;
+static GQueue redis_resync_dels = G_QUEUE_INIT;
+static unsigned int redis_resync_del_dropped;
+static bool redis_resync_requested;	/* under redis_repair_lock */
+static int64_t redis_resync_started_us;
+
+static void redis_resync_del_free(struct redis_resync_del *d) {
+	g_free(d->callid);
+	g_free(d);
+}
+
+static void redis_resync_note_del(const str *callid, int db) {
+	if (!rtpe_config.redis_resync_on_master_change || db < 0)
+		return;
+	int64_t now = now_us();
+	struct redis_resync_del *d = g_new(__typeof(*d), 1);
+	*d = (__typeof(*d)) { .callid = g_strndup(callid->s, callid->len), .db = db, .when = now };
+	LOCK(&redis_resync_lock);
+	g_queue_push_tail(&redis_resync_dels, d);
+	// the last --redis-resync-delete-window, at most --redis-resync-delete-max:
+	// count what is dropped
+	int64_t since = now - rtpe_config.redis_resync_delete_window * 1000LL;
+	while ((d = g_queue_peek_head(&redis_resync_dels))) {
+		if (d->when >= since && redis_resync_dels.length <= rtpe_config.redis_resync_delete_max)
+			break;
+		if (d->when >= since)
+			redis_resync_del_dropped++;
+		redis_resync_del_free(g_queue_pop_head(&redis_resync_dels));
+	}
+}
+
+/* from redis_connect() with the INFO reply, by the thread that connects r */
+static void redis_resync_note_replid(struct redis *r, const char *info) {
+	char id[sizeof(r->master_replid)] = "";
+	const char *p = info ? strstr(info, "master_replid:") : NULL;
+	if (p) {
+		p += strlen("master_replid:");
+		g_strlcpy(id, p, MIN(sizeof(id), strcspn(p, "\r\n") + 1));
+	}
+	if (!id[0])
+		return;
+	if (r->master_replid[0] && strcmp(id, r->master_replid)
+			&& rtpe_config.redis_resync_on_master_change
+			&& r->role == MASTER_REDIS_ROLE && r == rtpe_redis_write)
+	{
+		rlog(LOG_NOTICE, "Redis %s has a new replication ID (%s, was %s): a new master; "
+				"writing own calls and recent deletions again",
+				endpoint_print_buf(&r->endpoint), id, r->master_replid);
+		LOCK(&redis_repair_lock);
+		redis_resync_requested = true;
+		cond_signal(&redis_repair_cond);
+	}
+	g_strlcpy(r->master_replid, id, sizeof(r->master_replid));
+}
+
+static void redis_resync_queue(struct redis *r) {
+	unsigned int dels = 0, calls = 0, dropped;
+	int64_t now = now_us();
+	int64_t since = now - rtpe_config.redis_resync_delete_window * 1000LL;
+	GQueue recent = G_QUEUE_INIT;
+	struct redis_resync_del *d;
+
+	// copied, so that r->lock is taken for one DEL at a time, and not
+	// together with redis_resync_lock
+	{
+		LOCK(&redis_resync_lock);
+		for (GList *l = redis_resync_dels.head; l; l = l->next) {
+			d = l->data;
+			if (d->when < since)
+				continue;
+			struct redis_resync_del *copy = g_new(__typeof(*copy), 1);
+			*copy = (__typeof(*copy)) { .callid = g_strdup(d->callid), .db = d->db };
+			g_queue_push_tail(&recent, copy);
+		}
+		dropped = redis_resync_del_dropped;
+		redis_resync_del_dropped = 0;
+	}
+	while ((d = g_queue_pop_head(&recent))) {
+		{
+			LOCK(&r->lock);	// for the hand-over in redis_repair_mark_del()
+			str id = STR(d->callid);
+			redis_repair_mark_del(&id, d->db, NULL);
+		}
+		redis_resync_del_free(d);
+		dels++;
+	}
+
+	// own calls stored at least once (not those with no-redis-update), one
+	// call at a time. A call created meanwhile is written to the new master
+	// anyway. One deleted meanwhile is skipped once out of the call table:
+	// its deletion has dealt with its key, and the table lock orders the
+	// mark before a deletion that has not removed it yet.
+	ITERATE_CALL_LIST_START(CALL_ITERATOR_MAIN, c);
+		if (IS_OWN_CALL(c) && c->redis_hosted_db >= 0) {
+			RWLOCK_R(&rtpe_callhash_lock);
+			if (t_hash_table_lookup(rtpe_callhash, &c->callid) == c) {
+				redis_repair_mark(c);
+				calls++;
+			}
+		}
+	ITERATE_CALL_LIST_NEXT_END(c);
+
+	rlog(LOG_NOTICE, "Redis: resync after a master change: %u own calls and %u deletions queued%s",
+			calls, dels, dropped ? " (some older deletions were dropped: too many)" : "");
+	RTPE_STATS_INC(redis_resyncs);
+	RTPE_STATS_ADD(redis_resync_calls, calls);
+	RTPE_STATS_ADD(redis_resync_deletes, dels);
+	redis_resync_started_us = now;
+}
+
+static void redis_repair_loop(void *d) {
+	struct thread_waker waker = { .lock = &redis_repair_lock, .cond = &redis_repair_cond };
+	int64_t next_us = 0, report_us = 0;
+	unsigned int repaired = 0;
+
+	thread_waker_add(&waker);
+
+	while (!rtpe_shutdown) {
+		rtpe_now = now_us();
+		// read each time: the CLI's redisdisable moves writes to --redis
+		struct redis *r = rtpe_redis_write;
+
+		bool resync = false;
+		struct redis_repair_entry *e = NULL;
+		{
+			LOCK(&redis_repair_lock);
+			// set under this lock, and checked before every wait
+			resync = redis_resync_requested;
+			redis_resync_requested = false;
+			unsigned int pending = t_hash_table_size(redis_repair_pending);
+			if (redis_resync_started_us && !pending) {
+				rlog(LOG_NOTICE, "Redis: resync after a master change done in %" PRId64 " ms",
+						(now_us() - redis_resync_started_us) / 1000);
+				redis_resync_started_us = 0;
+			}
+			if ((repaired || redis_repair_overflow) && rtpe_now - report_us >= 1000000) {
+				unsigned int overflow = redis_repair_overflow;
+				redis_repair_overflow = 0;
+				rlog(LOG_NOTICE, "Redis: %u writes repaired, %u still pending%s",
+						repaired, pending,
+						overflow ? " (some calls could not be queued: queue full)" : "");
+				repaired = 0;
+				report_us = rtpe_now;
+			}
+			if (!resync && rtpe_now >= next_us && pending) {
+				__auto_type it = t_hash_table_iter(redis_repair_pending);
+				str *id;
+				if (t_hash_table_iter_next(&it, &id, &e))
+					t_hash_table_steal_extended(redis_repair_pending, id, NULL, NULL);
+			}
+			if (!e && !resync) {
+				int64_t until = rtpe_now + 1000000;
+				if (next_us > rtpe_now)
+					until = MIN(until, next_us);
+				cond_timedwait(&redis_repair_cond, &redis_repair_lock, until);
+				continue;
+			}
+		}
+
+		if (resync) {
+			redis_resync_queue(r);	// takes r->lock: not under redis_repair_lock
+			next_us = 0;
+			continue;
+		}
+
+		int ret = redis_repair_one(r, e);
+		if (ret > 0) {
+			repaired++;
+			RTPE_STATS_INC(redis_repaired_writes);
+		}
+		else if (ret < 0)
+			next_us = now_us() + 1000000;	// marked again
+		redis_repair_entry_free(e);
+	}
+
+	thread_waker_del(&waker);
+}
+
+/* from main(), before the threads that write call data start */
+void redis_repair_start(void) {
+	if (!redis_repair_enabled())
+		return;
+	redis_repair_pending = redis_repair_ht_new();
+	if (rtpe_redis_write)
+		// not idle scheduling: it holds r->lock, which signalling waits for
+		thread_create_detach(redis_repair_loop, NULL, "redis repair");
+}
+
+/* at shutdown, after the threads are gone and before the calls are freed */
+void redis_repair_free(void) {
+	g_queue_clear_full(&redis_resync_dels, (GDestroyNotify) redis_resync_del_free);
+	if (!t_hash_table_is_set(redis_repair_pending))
+		return;
+	unsigned int n = t_hash_table_size(redis_repair_pending);
+	if (n)
+		ilog(LOG_WARN, "Redis: %u writes not repaired at shutdown", n);
+	t_hash_table_destroy_ptr(&redis_repair_pending);
 }

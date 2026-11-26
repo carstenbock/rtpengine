@@ -5,9 +5,9 @@ use warnings;
 use NGCP::Rtpengine::Test;
 use NGCP::Rtpclient::SRTP;
 use NGCP::Rtpengine::AutoTest;
+use NGCP::Rtpengine::FakeRedis;
 use Test::More;
 use Test2::Tools::Compare qw();
-use Socket qw(AF_INET SOCK_STREAM sockaddr_in pack_sockaddr_in inet_aton);
 use Bencode;
 use Data::Dumper;
 
@@ -15,141 +15,105 @@ $Data::Dumper::Sortkeys = 1;
 
 
 # fake Redis listener
-my $redis_listener;
-socket($redis_listener, AF_INET, SOCK_STREAM, 0) or die;
-bind($redis_listener, sockaddr_in(6379, inet_aton('203.0.113.42'))) or die;
-listen($redis_listener, 10) or die;
+my $redis_listener = redis_listen('203.0.113.42');
 
 my ($redis_fd, $redis_notify, $redis_subscribe);
 
-
-sub redis_rd {
-	my ($fd, $len) = @_;
-	my $buf;
-	alarm(1);
-	recv($fd, $buf, $len, 0) or die;
-	alarm(0);
-	return $buf;
-}
-sub redis_i {
-	my ($fd, $i, $n) = @_;
-	my $buf = redis_rd($fd, length($i));
-	is($buf, $i, $n);
-}
-sub redis_io {
-	my ($fd, $i, $o, $n) = @_;
-	redis_i($fd, $i, $n);
-	send($fd, $o, 0) or die;
-};
+my $info = info_reply('master', short => 1);
 
 
 $NGCP::Rtpengine::AutoTest::launch_cb = sub {
 	# accept Redis connection and read preamble
 
-	accept($redis_fd, $redis_listener) or die;
+	$redis_fd = redis_accept($redis_listener);
 
-	redis_io($redis_fd, "*1\r\n\$4\r\nPING\r\n",
-		"+PONG\r\n",
-		"PING 1");
-	redis_io($redis_fd, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n2\r\n",
-		"+OK\r\n",
-		"SELECT 1");
-	redis_io($redis_fd, "*1\r\n\$4\r\nINFO\r\n",
-		"\$13\r\nrole:master\r\n\r\n",
-		"INFO 1");
-	redis_io($redis_fd, "*2\r\n\$4\r\nTYPE\r\n\$5\r\ncalls\r\n",
-		"+none\r\n",
-		"TYPE 1");
+	redis_expect($redis_fd, ['PING'], "+PONG\r\n", "PING 1");
+	redis_expect($redis_fd, ['SELECT', 2], "+OK\r\n", "SELECT 1");
+	redis_expect($redis_fd, ['INFO'], $info, "INFO 1");
+	redis_expect($redis_fd, ['TYPE', 'calls'], "+none\r\n", "TYPE 1");
 
 	# second FD, notification socket
 
-	accept($redis_notify, $redis_listener) or die;
+	$redis_notify = redis_accept($redis_listener);
 
-	redis_io($redis_notify, "*1\r\n\$4\r\nPING\r\n",
-		"+PONG\r\n",
-		"PING 2");
-	redis_io($redis_notify, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n2\r\n",
-		"+OK\r\n",
-		"SELECT 2");
-	redis_io($redis_notify, "*1\r\n\$4\r\nINFO\r\n",
-		"\$13\r\nrole:master\r\n\r\n",
-		"INFO 2");
-	redis_io($redis_notify, "*2\r\n\$4\r\nTYPE\r\n\$5\r\ncalls\r\n",
-		"+none\r\n",
-		"TYPE 2");
+	redis_expect($redis_notify, ['PING'], "+PONG\r\n", "PING 2");
+	redis_expect($redis_notify, ['SELECT', 2], "+OK\r\n", "SELECT 2");
+	redis_expect($redis_notify, ['INFO'], $info, "INFO 2");
+	redis_expect($redis_notify, ['TYPE', 'calls'], "+none\r\n", "TYPE 2");
 
 	# two more sockets from different threads
 
-	my @fds;
-	accept($fds[0], $redis_listener) or die;
-	accept($fds[1], $redis_listener) or die;
+	my @fds = (redis_accept($redis_listener), redis_accept($redis_listener));
 
 	# notification socket re-init
 
-	redis_io($redis_notify, "*1\r\n\$4\r\nPING\r\n",
-		"+PONG\r\n",
-		"PING 2+1");
+	redis_expect($redis_notify, ['PING'], "+PONG\r\n", "PING 2+1");
 
-	for my $i (0, 1) {
-		my $fd = $fds[$i];
+	for my $fd (@fds) {
+		my $c = redis_read($fd);
 
-		my $s = redis_rd($fd, 10);
-
-		if ($s eq "*2\r\n\$10\r\np") {
+		if ($c && $c->[0] eq 'psubscribe') {
 			$redis_subscribe = $fd;
 
-			redis_io($fd, "subscribe\r\n\$16\r\n__keyspace\@3__:*\r\n",
-				"*3\r\n\$10\r\npsubscribe\r\n\$16\r\n__keyspace\@3__:*\r\n:1\r\n",
-				"psubscribe");
+			is(join(' ', @$c), "psubscribe __keyspace\@3__:*", "psubscribe");
+			redis_send($fd, "*3\r\n\$10\r\npsubscribe\r\n\$16\r\n__keyspace\@3__:*\r\n:1\r\n");
 		}
-		elsif ($s eq "*1\r\n\$4\r\nPI") {
+		elsif ($c && $c->[0] eq 'PING') {
 			# dup restore socket
 
-			redis_io($fd, "NG\r\n",
-				"+PONG\r\n",
-				"PING 3");
-			redis_io($fd, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n2\r\n",
-				"+OK\r\n",
-				"SELECT 3");
-			redis_io($fd, "*1\r\n\$4\r\nINFO\r\n",
-				"\$13\r\nrole:master\r\n\r\n",
-				"INFO 3");
-			redis_io($fd, "*2\r\n\$4\r\nTYPE\r\n\$5\r\ncalls\r\n",
-				"+none\r\n",
-				"TYPE 3");
+			is(join(' ', @$c), 'PING', "PING 3");
+			redis_send($fd, "+PONG\r\n");
+			redis_expect($fd, ['SELECT', 2], "+OK\r\n", "SELECT 3");
+			redis_expect($fd, ['INFO'], $info, "INFO 3");
+			redis_expect($fd, ['TYPE', 'calls'], "+none\r\n", "TYPE 3");
 
 			# check conn, select DB, get keys, reset DB
 
-			redis_io($fd, "*1\r\n\$4\r\nPING\r\n",
-				"+PONG\r\n",
-				"PING 4");
-			redis_io($fd, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n3\r\n",
-				"+OK\r\n",
-				"SELECT 4");
-			redis_io($fd, "*2\r\n\$4\r\nKEYS\r\n\$1\r\n*\r\n",
-				"*0\r\n",
-				"KEYS 4");
-			redis_io($fd, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n2\r\n",
-				"+OK\r\n",
-				"SELECT 4+1");
+			redis_expect($fd, ['PING'], "+PONG\r\n", "PING 4");
+			redis_expect($fd, ['SELECT', 3], "+OK\r\n", "SELECT 4");
+			redis_expect($fd, ['KEYS', '*'], "*0\r\n", "KEYS 4");
+			redis_expect($fd, ['SELECT', 2], "+OK\r\n", "SELECT 4+1");
 		}
 	}
 
 	# restore from main socket
 
-	redis_io($redis_fd, "*1\r\n\$4\r\nPING\r\n",
-		"+PONG\r\n",
-		"PING 5");
-	redis_io($redis_fd, "*2\r\n\$4\r\nKEYS\r\n\$1\r\n*\r\n",
-		"*0\r\n",
-		"KEYS 5");
+	redis_expect($redis_fd, ['PING'], "+PONG\r\n", "PING 5");
+	redis_expect($redis_fd, ['KEYS', '*'], "*1\r\n\$6\r\nbadown\r\n", "KEYS 5");
+
+	# one own record, which cannot be restored: the restore thread's own
+	# connection reads it ...
+
+	my $restore_fd = redis_accept($redis_listener);
+	redis_expect($restore_fd, ['PING'], "+PONG\r\n", "PING 6");
+	redis_expect($restore_fd, ['SELECT', 2], "+OK\r\n", "SELECT 6");
+	redis_expect($restore_fd, ['INFO'], $info, "INFO 6");
+	redis_expect($restore_fd, ['TYPE', 'calls'], "+none\r\n", "TYPE 6");
+	redis_expect($restore_fd, ['GET', 'badown'], "\$9\r\nnot-a-rec\r\n", "GET 6");
+
+	# ... and the record is deleted from our own DB on the write connection,
+	# and on no other connection
+
+	redis_expect($redis_fd, ['DEL', 'badown'], ":1\r\n", "DEL of an unrestorable own record");
+	is(no_command($redis_notify), '', 'no DEL of an own record on the notification connection');
 };
+
+# whatever command comes within 0.5 s, answered so that the daemon does not
+# wait; '' if none
+sub no_command {
+	my ($fd) = @_;
+	return '' unless readable($fd, 0.5);
+	my $c = redis_read($fd, 1) or return '';
+	redis_send($fd, ":1\r\n");
+	return join(' ', @$c);
+}
 
 
 autotest_start(qw(--config-file=none -t -1 -i 203.0.113.1
 			-n 2223 -f -L 7 -E
 			--redis=203.0.113.42:6379/2
 			--subscribe-keyspace=3
+			--redis-num-threads=1
 		))
 		or die;
 
@@ -157,24 +121,16 @@ autotest_start(qw(--config-file=none -t -1 -i 203.0.113.1
 
 my $json_exp;
 $NGCP::Rtpengine::req_cb = sub {
-	redis_io($redis_fd, "*1\r\n\$4\r\nPING\r\n", "+PONG\r\n", "req PING");
-	redis_i($redis_fd, "*5\r\n\$3\r\nSET\r\n\$" . length(cid()) . "\r\n" . cid() . "\r\n\$", "req intro");
-	# dumbly expect 4-digit number as length
-	my $buf;
-	alarm(1);
-	recv($redis_fd, $buf, 6, 0) or die;
-	alarm(0);
-	is(substr($buf, 4, 2), "\r\n", "4-digit number");
-	my $len = int($buf);
-	alarm(1);
-	recv($redis_fd, $buf, $len, 0) or die;
-	alarm(0);
-	my $json = Bencode::bdecode($buf, 1);
+	redis_expect($redis_fd, ['PING'], "+PONG\r\n", "req PING");
+	# a record large enough to need more than one read is normal
+	my $c = redis_read($redis_fd);
+	is(join(' ', @$c[0, 1]), 'SET ' . cid(), "req intro");
+	ok(@$c == 5 && length($c->[2]), "record length");
+	my $json = Bencode::bdecode($c->[2], 1);
 	#print Dumper($json);
 	Test2::Tools::Compare::like($json, $json_exp, "JSON");
-	redis_io($redis_fd, "\r\n\$2\r\nEX\r\n\$5\r\n86400\r\n",
-		"+OK\r\n",
-		"req outro");
+	is(join(' ', @$c[3, 4]), 'EX 86400', "req outro");
+	redis_send($redis_fd, "+OK\r\n");
 };
 
 
@@ -241,7 +197,7 @@ $json_exp = {
 		 'format_str' => '0 8',
 		 'index' => '1',
 		 'logical_intf' => 'default',
-		 'media_flags' => '274880135180',
+		 'media_flags' => '274878038028',
 		 'protocol' => 'RTP/AVP',
 		 'ptime' => '0',
 		 'tag' => '1',
@@ -289,6 +245,7 @@ $json_exp = {
 		   ],
   'rtp_sinks-3' => [],
   'sfd-0' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -297,6 +254,7 @@ $json_exp = {
 	       'stream' => '0'
 	     },
   'sfd-1' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -305,6 +263,7 @@ $json_exp = {
 	       'stream' => '1'
 	     },
   'sfd-2' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -313,6 +272,7 @@ $json_exp = {
 	       'stream' => '2'
 	     },
   'sfd-3' => {
+	       'confirmed' => '0',
 	       'fd' => qr/^\d+$/,
 	       'local_intf_uid' => '0',
 	       'localport' => qr/^\d+$/,
@@ -320,12 +280,16 @@ $json_exp = {
 	       'pref_family' => 'IP4',
 	       'stream' => '3'
 	     },
+  'ssrc_out_table-0' => [],
+  'ssrc_out_table-1' => [],
   'ssrc_table-0' => [],
   'ssrc_table-1' => [],
   'stream-0' => {
 		  'advertised_endpoint' => '',
 		  'component' => '1',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '65536',
 		  'rtcp_sibling' => '1',
@@ -337,7 +301,9 @@ $json_exp = {
   'stream-1' => {
 		  'advertised_endpoint' => '',
 		  'component' => '2',
+		  'el_flags' => '0',
 		  'endpoint' => '',
+		  'learned_endpoint' => '',
 		  'media' => '1',
 		  'ps_flags' => '131072',
 		  'rtcp_sibling' => '4294967295',
@@ -349,7 +315,9 @@ $json_exp = {
   'stream-2' => {
 		  'advertised_endpoint' => '198.51.100.1:3000',
 		  'component' => '1',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3000',
+		  'learned_endpoint' => '198.51.100.1:3000',
 		  'media' => '0',
 		  'ps_flags' => '68222976',
 		  'rtcp_sibling' => '3',
@@ -361,7 +329,9 @@ $json_exp = {
   'stream-3' => {
 		  'advertised_endpoint' => '198.51.100.1:3001',
 		  'component' => '2',
+		  'el_flags' => '3',
 		  'endpoint' => '198.51.100.1:3001',
+		  'learned_endpoint' => '198.51.100.1:3001',
 		  'media' => '0',
 		  'ps_flags' => '1179649',
 		  'rtcp_sibling' => '4294967295',
@@ -572,6 +542,7 @@ my $dict = {
                            ],
           'rtp_sinks-3' => [],
           'sfd-0' => {
+                       'confirmed' => \'0',
                        'fd' => \'9',
                        'local_intf_uid' => \'0',
                        'localport' => \'7872',
@@ -580,6 +551,7 @@ my $dict = {
                        'stream' => \'0'
                      },
           'sfd-1' => {
+                       'confirmed' => \'0',
                        'fd' => \'15',
                        'local_intf_uid' => \'0',
                        'localport' => \'7873',
@@ -588,6 +560,7 @@ my $dict = {
                        'stream' => \'1'
                      },
           'sfd-2' => {
+                       'confirmed' => \'1',
                        'fd' => \'16',
                        'local_intf_uid' => \'0',
                        'localport' => \'8206',
@@ -596,6 +569,7 @@ my $dict = {
                        'stream' => \'2'
                      },
           'sfd-3' => {
+                       'confirmed' => \'0',
                        'fd' => \'17',
                        'local_intf_uid' => \'0',
                        'localport' => \'8207',
@@ -608,7 +582,9 @@ my $dict = {
           'stream-0' => {
                           'advertised_endpoint' => '',
                           'component' => \'1',
+                          'el_flags' => \'0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => \'1',
                           'ps_flags' => \'65536',
                           'rtcp_sibling' => \'1',
@@ -620,7 +596,9 @@ my $dict = {
           'stream-1' => {
                           'advertised_endpoint' => '',
                           'component' => \'2',
+                          'el_flags' => \'0',
                           'endpoint' => '',
+                          'learned_endpoint' => '',
                           'media' => \'1',
                           'ps_flags' => \'131072',
                           'rtcp_sibling' => \'4294967295',
@@ -632,7 +610,9 @@ my $dict = {
           'stream-2' => {
                           'advertised_endpoint' => '198.51.100.1:3000',
                           'component' => \'1',
+                          'el_flags' => \'3',
                           'endpoint' => '198.51.100.1:3000',
+                          'learned_endpoint' => '198.51.100.1:3000',
                           'media' => \'0',
                           'ps_flags' => \'68222976',
                           'rtcp_sibling' => \'3',
@@ -644,7 +624,9 @@ my $dict = {
           'stream-3' => {
                           'advertised_endpoint' => '198.51.100.1:3001',
                           'component' => \'2',
+                          'el_flags' => \'3',
                           'endpoint' => '198.51.100.1:3001',
+                          'learned_endpoint' => '198.51.100.1:3001',
                           'media' => \'0',
                           'ps_flags' => \'1179649',
                           'rtcp_sibling' => \'4294967295',
@@ -715,17 +697,11 @@ my $dict = {
         };
 
 my $bdict = Bencode::bencode($dict),
-send($redis_subscribe, "*4\r\n\$8\r\npmessage\r\n\$16\r\n__keyspace\@3__:*\r\n\$21\r\n__keyspace\@3__:foobar\r\n\$3\r\nset\r\n", 0);
+redis_send($redis_subscribe, "*4\r\n\$8\r\npmessage\r\n\$16\r\n__keyspace\@3__:*\r\n\$21\r\n__keyspace\@3__:foobar\r\n\$3\r\nset\r\n");
 
-redis_io($redis_notify, "*1\r\n\$4\r\nPING\r\n",
-	"+PONG\r\n",
-	"PING");
-redis_io($redis_notify, "*2\r\n\$6\r\nSELECT\r\n\$1\r\n3\r\n",
-	"+OK\r\n",
-	"SELECT");
-redis_io($redis_notify, "*2\r\n\$3\r\nGET\r\n\$6\r\nfoobar\r\n",
-	"\$" . length($bdict) . "\r\n$bdict\r\n",
-	"GET");
+redis_expect($redis_notify, ['PING'], "+PONG\r\n", "PING");
+redis_expect($redis_notify, ['SELECT', 3], "+OK\r\n", "SELECT");
+redis_expect($redis_notify, ['GET', 'foobar'], "\$" . length($bdict) . "\r\n$bdict\r\n", "GET");
 
 sleep(1); # wait for call to be created
 
@@ -736,7 +712,32 @@ is($#calls, 1, 'calls len');
 is($calls[0], cid(), 'call ID');
 is($calls[1], 'foobar', 'call ID');
 
+# peer address confirmation survives the restore
+$resp = rtpe_req('query', 'restored call', { 'call-id' => 'foobar' });
+my $streams = $resp->{tags}{ML1}{medias}[0]{streams};
+ok((grep { $_ eq 'confirmed' } @{$streams->[0]{flags}}), 'restored stream confirmed');
+ok(!(grep { $_ eq 'confirmed' } @{$streams->[1]{flags}}), 'restored stream unconfirmed');
+
 rtpe_req('delete', 'delete', {'call-id' => 'foobar', 'delete delay' => 0});
+
+$resp = rtpe_req('list', 'list', {});
+is($#{$resp->{calls}}, 0, 'calls len');
+is($resp->{calls}[0], cid(), 'call ID');
+
+
+
+# foreign call whose record cannot be restored: the key belongs to its owner,
+# so a failed restore must not delete it, on either connection
+
+redis_send($redis_subscribe, "*4\r\n\$8\r\npmessage\r\n\$16\r\n__keyspace\@3__:*\r\n\$22\r\n__keyspace\@3__:badcall\r\n\$3\r\nset\r\n");
+
+redis_expect($redis_notify, ['PING'], "+PONG\r\n", "PING");
+redis_expect($redis_notify, ['GET', 'badcall'], "\$9\r\nnot-a-rec\r\n", "GET unrestorable");
+
+# nothing may follow on the write or the notification connection
+for my $fd ([$redis_fd, 'write connection'], [$redis_notify, 'notification connection']) {
+	is(no_command($fd->[0]), '', "no DEL of a foreign key on the $fd->[1]");
+}
 
 $resp = rtpe_req('list', 'list', {});
 is($#{$resp->{calls}}, 0, 'calls len');

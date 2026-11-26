@@ -35,6 +35,7 @@ struct websocket_conn {
 	// used in the single threaded libwebsockets context
 	struct lws *wsi;
 	endpoint_t endpoint;
+	endpoint_t local;
 	char *uri; // for websocket connections only
 	struct websocket_message *wm; // while in progress
 
@@ -44,6 +45,8 @@ struct websocket_conn {
 	websocket_message_q messages;
 	cond_t cond;
 	janus_sessions_ht janus_sessions;
+
+	IQUEUE_LINK queue_link; // protected by websocket_callback_lock
 
 	// output buffer - also protected by lock
 	websocket_output_q output_q;
@@ -61,8 +64,11 @@ struct websocket_ng_buf {
 static GQueue websocket_vhost_configs;
 static struct lws_context *websocket_context;
 static GThreadPool *websocket_threads;
+// Workers only enqueue writable notifications. The LWS service thread
+// consumes this queue after lws_service() returns.
+typedef IQUEUE(struct websocket_conn, queue_link) websocket_callback_queue;
+static websocket_callback_queue websocket_pending_writes;
 static mutex_t websocket_callback_lock = MUTEX_STATIC_INIT;
-static mutex_t websocket_service_lock = MUTEX_STATIC_INIT;
 
 
 static struct websocket_message *websocket_message_new(struct websocket_conn *wc) {
@@ -133,67 +139,47 @@ static void __websocket_write_raw(struct websocket_conn *wc, const char *msg, si
 	t_queue_push_tail(&wc->output_q, websocket_output_new());
 }
 
-// called after all writes are done - non-locking
-// may intermittently release wc->lock
+// Called with wc->lock held, after appending response data. Do not wait
+// for the LWS service lock here: the service thread can be closing another
+// connection and waiting for a queued worker to finish (issue #2197).
 static void __websocket_write_done(struct websocket_conn *wc) {
-	while (true) {
-		// If this connection is already closed, don't trigger
-		// a wakeup of the service thread and don't request a
-		// writeable callback. We can't write anyway if the
-		// connection is already closed. Prevents a deadlock
-		// between acquiring the service lock here and the
-		// websocket_conn_cleanup called from within the service
-		// loop.
-		if (!wc->wsi)
-			return;
+	if (!wc->wsi)
+		return;
 
-		// Sadly lws_callback_on_writable() doesn't do any internal
-		// locking, therefore we must protect it against a concurrently
-		// running lws_service(), as well as against other threads
-		// invoking lws_callback_on_writable().
-		//
-		// Acquire the callback lock first, which is normally unlocked,
-		// then wake up the service thread and try to break out of
-		// lws_service().  The service thread holds the service lock
-		// while lws_service() is executing and releases it as soon as
-		// lws_service() is done. We therefore try to acquire the
-		// service lock here, which blocks us until lws_service() is
-		// actually done. At this point the service thread will try to
-		// acquire the callback lock, which is still held by us here,
-		// and so the service thread will block until we are done
-		// calling lws_callback_on_writable(). Finally we release both
-		// locks, which allows the service thread to resume
-		// lws_service().
-		//
-		// The suggested approach of using
-		// LWS_CALLBACK_EVENT_WAIT_CANCELLED together with a queue and
-		// then calling lws_callback_on_writable() from the service
-		// thread is not usable as libwebsockets 2.0 doesn't support
-		// LWS_CALLBACK_EVENT_WAIT_CANCELLED.
+	mutex_lock(&websocket_callback_lock);
+	if (!i_queue_is_linked(&websocket_pending_writes, wc))
+		i_queue_push_tail(&websocket_pending_writes, wc);
+	mutex_unlock(&websocket_callback_lock);
 
-		mutex_lock(&websocket_callback_lock);
-		lws_cancel_service(websocket_context);
-
-		if (mutex_trylock(&websocket_service_lock)) {
-			// Wrong lock order: service_lock should be the outer lock
-			// and wc->lock should be the inner lock. The connection may
-			// be in the process of being closed (websocket_conn_cleanup).
-			// Release wc->lock and try again.
-			mutex_unlock(&websocket_callback_lock);
-			mutex_unlock(&wc->lock);
-			sched_yield();
-			mutex_lock(&wc->lock);
-			continue;
-		}
-		lws_callback_on_writable(wc->wsi);
-
-		mutex_unlock(&websocket_service_lock);
-		mutex_unlock(&websocket_callback_lock);
-
-		break;
-	}
+	// This can be called safely from a worker; only the service thread
+	// invokes lws_callback_on_writable() while not inside lws_service().
+	lws_cancel_service(websocket_context);
 }
 
+// Executed only by the LWS service thread, outside lws_service().
+// Caller holds the service lock; callback_lock only protects the queue.
+static void websocket_flush_write_notifications(void) {
+	// Only the service thread can free an LWS connection, so a popped
+	// connection remains live until its writable event is scheduled.
+	// Do not hold the queue lock inside libwebsockets, as callbacks can
+	// re-enter the HTTP/WS code.
+	mutex_lock(&websocket_callback_lock);
+	unsigned int pending = websocket_pending_writes.length;
+	mutex_unlock(&websocket_callback_lock);
+
+	// Process a snapshot to avoid starving lws_service() if producers
+	// continuously queue new callbacks.
+	while (pending--) {
+		mutex_lock(&websocket_callback_lock);
+		struct websocket_conn *wc = i_queue_pop_head(&websocket_pending_writes);
+		mutex_unlock(&websocket_callback_lock);
+
+		if (!wc)
+			break;
+		if (wc->wsi)
+			lws_callback_on_writable(wc->wsi);
+	}
+}
 
 // adds data to output buffer (can be null) and triggers specified response: http or binary websocket - non-locking
 void __websocket_write_http_len(struct websocket_conn *wc, const char *msg, size_t len) {
@@ -533,23 +519,20 @@ static const char *websocket_cli_process(struct websocket_message *wm) {
 }
 
 
-static void websocket_ng_send_ws(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from,
-		void *p1)
+static void websocket_ng_send_ws(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		struct websocket_conn *wc)
 {
-	struct websocket_conn *wc = p1;
-	{
-		LOCK(&wc->lock);
-		if (cookie) {
-			__websocket_queue_raw(wc, cookie->s, cookie->len);
-			__websocket_queue_raw(wc, " ", 1);
-		}
-		__websocket_queue_raw(wc, body->s, body->len);
-		__websocket_write_binary(wc, NULL, 0);
-		__websocket_write_done(wc);
+	LOCK(&wc->lock);
+	if (cookie) {
+		__websocket_queue_raw(wc, cookie->s, cookie->len);
+		__websocket_queue_raw(wc, " ", 1);
 	}
+	__websocket_queue_raw(wc, body->s, body->len);
+	__websocket_write_binary(wc, NULL, 0);
+	__websocket_write_done(wc);
 }
 
-static void websocket_ng_send_http(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from,
+static void websocket_ng_send_http(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
 		struct websocket_conn *wc, const char *content_type)
 {
 	LOCK(&wc->lock);
@@ -564,28 +547,45 @@ static void websocket_ng_send_http(str *cookie, str *body, const endpoint_t *sin
 	__websocket_write_done(wc);
 }
 
-static void websocket_ng_send_http_ng(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from,
-		void *p1)
+static void websocket_ng_send_http_ng(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		struct websocket_conn *wc)
 {
-	websocket_ng_send_http(cookie, body, sin, from, p1, "application/x-rtpengine-ng");
+	websocket_ng_send_http(cookie, body, sin, from, wc, "application/x-rtpengine-ng");
 }
 
-static void websocket_ng_send_http_json(str *cookie, str *body, const endpoint_t *sin, const sockaddr_t *from,
-		void *p1)
+static void websocket_ng_send_http_json(str *cookie, str *body, const endpoint_t *sin, const endpoint_t *from,
+		struct websocket_conn *wc)
 {
-	websocket_ng_send_http(cookie, body, sin, from, p1, "application/json");
+	websocket_ng_send_http(cookie, body, sin, from, wc, "application/json");
 }
 
 static void __ng_buf_free(struct websocket_ng_buf *buf) {
 	g_string_free(buf->body, TRUE);
 }
 
+static const endpoint_t *websocket_get_local_endpoint(struct websocket_conn *wc) {
+	if (wc->local.address.family)
+		return &wc->local;
+
+	int fd = lws_get_socket_fd(wc->wsi);
+	if (fd == -1)
+		return NULL;
+	struct sockaddr_storage addr;
+	socklen_t len = sizeof(addr);
+	int r = getsockname(fd, (struct sockaddr *) &addr, &len);
+	if (r)
+		return NULL;
+	endpoint_parse_sockaddr_storage(&wc->local, &addr);
+	return &wc->local;
+}
+
 static const char *websocket_ng_process_generic(struct websocket_message *wm,
 		__typeof__(control_ng_process) cb)
 {
 	__auto_type buf = obj_alloc0(struct websocket_ng_buf, __ng_buf_free);
+	__auto_type wc = wm->wc;
 
-	endpoint_print(&wm->wc->endpoint, buf->addr, sizeof(buf->addr));
+	endpoint_print(&wc->endpoint, buf->addr, sizeof(buf->addr));
 
 	ilogs(http, LOG_DEBUG, "Processing websocket NG req from %s", buf->addr);
 
@@ -593,9 +593,12 @@ static const char *websocket_ng_process_generic(struct websocket_message *wm,
 	buf->body = wm->body;
 	wm->body = g_string_new("");
 	buf->cmd = STR_LEN(buf->body->str, buf->body->len);
-	buf->endpoint = wm->wc->endpoint;
+	buf->endpoint = wc->endpoint;
 
-	cb(&buf->cmd, &buf->endpoint, buf->addr, NULL, websocket_ng_send_ws, wm->wc, &buf->obj);
+	const endpoint_t *local = websocket_get_local_endpoint(wc);
+
+	cb(&buf->cmd, &buf->endpoint, buf->addr, local,
+			websocket_ng_send_ws, wc, &buf->obj);
 
 	obj_put(buf);
 
@@ -611,8 +614,9 @@ static const char *websocket_http_ng_generic(struct websocket_message *wm,
 		__typeof__(control_ng_process) cb)
 {
 	__auto_type buf = obj_alloc0(struct websocket_ng_buf, __ng_buf_free);
+	__auto_type wc = wm->wc;
 
-	endpoint_print(&wm->wc->endpoint, buf->addr, sizeof(buf->addr));
+	endpoint_print(&wc->endpoint, buf->addr, sizeof(buf->addr));
 
 	ilogs(http, LOG_DEBUG, "Responding to POST /ng from %s", buf->addr);
 
@@ -620,12 +624,14 @@ static const char *websocket_http_ng_generic(struct websocket_message *wm,
 	buf->body = wm->body;
 	wm->body = g_string_new("");
 	buf->cmd = STR_LEN(buf->body->str, buf->body->len);
-	buf->endpoint = wm->wc->endpoint;
+	buf->endpoint = wc->endpoint;
 
-	if (cb(&buf->cmd, &buf->endpoint, buf->addr, NULL,
+	const endpoint_t *local = websocket_get_local_endpoint(wc);
+
+	if (cb(&buf->cmd, &buf->endpoint, buf->addr, local,
 				wm->content_type == CT_JSON
 				? websocket_ng_send_http_json
-				: websocket_ng_send_http_ng, wm->wc,
+				: websocket_ng_send_http_ng, wc,
 				&buf->obj))
 		websocket_http_complete(wm->wc, 600, "text/plain", 6, "error\n");
 
@@ -780,6 +786,12 @@ static void websocket_conn_cleanup(struct websocket_conn *wc) {
 	mutex_lock(&wc->lock);
 
 	wc->wsi = NULL;
+	// Drop any queued callback before LWS frees its session storage.
+	// Lock order is wc->lock, then websocket_callback_lock everywhere.
+	mutex_lock(&websocket_callback_lock);
+	if (i_queue_is_linked(&websocket_pending_writes, wc))
+		i_queue_delete(&websocket_pending_writes, wc);
+	mutex_unlock(&websocket_callback_lock);
 	while (wc->jobs)
 		cond_wait(&wc->cond, &wc->lock);
 
@@ -1131,6 +1143,7 @@ static void websocket_cleanup(void) {
 
 
 static void addr_any_v6_consolidate(endpoint_t eps[2], bool have_lws_ipv6) {
+#if !(LWS_LIBRARY_VERSION_MAJOR >= 3 || (LWS_LIBRARY_VERSION_MAJOR == 2 && LWS_LIBRARY_VERSION_MINOR >= 1))
 	// Don't try to double bind on ADDR_ANY. If we find ADDR_ANY, bind to the
 	// v6 port and omit the v4 binding (and let libwebsockets handle the 4/6
 	// translation) unless we find ourselves without v6 support.
@@ -1149,6 +1162,7 @@ static void addr_any_v6_consolidate(endpoint_t eps[2], bool have_lws_ipv6) {
 
 	eps[0] = eps[1];
 	eps[1].port = 0;
+#endif
 }
 
 int websocket_init(void) {
@@ -1209,6 +1223,8 @@ int websocket_init(void) {
 				.protocols = websocket_protocols,
 				.keepalive_timeout = rtpe_config.http_keepalive_timeout,
 #if LWS_LIBRARY_VERSION_MAJOR >= 3 || (LWS_LIBRARY_VERSION_MAJOR == 2 && LWS_LIBRARY_VERSION_MINOR >= 1)
+				.options = LWS_SERVER_OPTION_IPV6_V6ONLY_MODIFY
+					| LWS_SERVER_OPTION_IPV6_V6ONLY_VALUE,
 				.pt_serv_buf_size = wci.pt_serv_buf_size,
 #endif
 			};
@@ -1298,14 +1314,10 @@ err:
 static void websocket_loop(void *p) {
 	ilogs(http, LOG_INFO, "Websocket listener thread running");
 	while (!rtpe_shutdown) {
-		// see websocket_write_raw() for locking logic
-
-		mutex_lock(&websocket_service_lock);
 		lws_service(websocket_context, 100);
-		mutex_unlock(&websocket_service_lock);
-
-		mutex_lock(&websocket_callback_lock);
-		mutex_unlock(&websocket_callback_lock);
+		// Flush only after LWS has exited its callbacks and is not
+		// holding the connection cleanup path.
+		websocket_flush_write_notifications();
 	}
 
 	websocket_cleanup();

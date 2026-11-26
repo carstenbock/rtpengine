@@ -1,22 +1,15 @@
 #include "media_socket.h"
 
-#include <stdio.h>
-#include <string.h>
-#include <glib.h>
 #include <errno.h>
 #include <netinet/in.h>
 
-#include "str.h"
 #include "ice.h"
-#include "socket.h"
 #include "redis.h"
 #include "rtp.h"
-#include "ice.h"
 #include "stun.h"
 #include "kernel.h"
 #include "rtcp.h"
 #include "sdp.h"
-#include "helpers.h"
 #include "log_d.h"
 #include "poller.h"
 #include "recording.h"
@@ -25,7 +18,6 @@
 #include "ssrc.h"
 #include "iptables.h"
 #include "main.h"
-#include "codec.h"
 #include "media_player.h"
 #include "jitter_buffer.h"
 #include "dtmf.h"
@@ -33,7 +25,7 @@
 #include "janus.h"
 #include "bufferpool.h"
 
-#include "nft_rtpengine.h"
+#include "common.h"
 
 #ifndef PORT_RANDOM_MIN
 #define PORT_RANDOM_MIN 6
@@ -76,6 +68,7 @@ struct packet_handler_ctx {
 	const char *unkernelize; // non-null if stream ought to be removed from kernel
 	bool unconfirm; // forget learned peer address
 	bool unkernelize_subscriptions; // if our peer address changed
+	bool unkernelize_all; // also apply to all other components (RTP/RTCP)
 	bool kernelize; // true if stream can be kernelized
 	bool rtcp_discard; // do not forward RTCP
 	bool media_set; // media explicitly know via MID header extension
@@ -272,13 +265,19 @@ static const struct streamhandler __sh_noop = {
 	.in		= &__shio_noop,
 	.out		= &__shio_noop,
 };
+/* Plain RTP output keeps the egress index in userspace (`rtp_update_index`)
+ * whatever the input: SRTP or AVPF input too, not only RTP/AVP. Otherwise a
+ * plain leg fed by SRTP or AVPF (e.g. a WebRTC client bridged to plain RTP) has
+ * no egress counter until the kernel takes over, and a fixed egress SSRC
+ * re-bases its sequence on that empty or stale counter. Integer arithmetic on
+ * userspace-forwarded packets only; the kernel already keeps the index. */
 static const struct streamhandler __sh_noop_index = {
 	.in		= &__shio_noop,
 	.out		= &__shio_noop_index,
 };
 static const struct streamhandler __sh_savp2avp = {
 	.in		= &__shio_decrypt,
-	.out		= &__shio_noop,
+	.out		= &__shio_noop_index,
 };
 static const struct streamhandler __sh_avp2savp = {
 	.in		= &__shio_noop,
@@ -286,7 +285,7 @@ static const struct streamhandler __sh_avp2savp = {
 };
 static const struct streamhandler __sh_avpf2avp = {
 	.in		= &__shio_avpf_strip,
-	.out		= &__shio_noop,
+	.out		= &__shio_noop_index,
 };
 static const struct streamhandler __sh_avpf2savp = {
 	.in		= &__shio_avpf_strip,
@@ -294,7 +293,7 @@ static const struct streamhandler __sh_avpf2savp = {
 };
 static const struct streamhandler __sh_savpf2avp = {
 	.in		= &__shio_decrypt_avpf_strip,
-	.out		= &__shio_noop,
+	.out		= &__shio_noop_index,
 };
 static const struct streamhandler __sh_savp2savp = {
 	.in		= &__shio_decrypt,
@@ -452,7 +451,7 @@ static intf_spec_ht __intf_spec_addr_type_hash;
 static local_intf_ht __local_intf_addr_type_hash;
 static logical_intf_q __preferred_lists_for_family[__SF_LAST];
 
-local_intf_q all_local_interfaces = TYPED_GQUEUE_INIT;
+all_local_intf_q all_local_interfaces = IQUEUE_INIT;
 
 TYPED_GHASHTABLE(local_sockets_ht, endpoint_t, stream_fd, endpoint_hash, endpoint_eq, NULL, stream_fd_put)
 static rwlock_t local_media_socket_endpoints_lock = RWLOCK_STATIC_INIT;
@@ -785,16 +784,16 @@ static void release_reserved_port(struct port_pool *pp, ports_q *list, unsigned 
 
 			assert(port == GPOINTER_TO_UINT(t_queue_peek_head(list)));
 
-			pp = l->data;
-			if (!port_is_in_range(pp, port))
+			struct port_pool *opp = l->data;
+			if (!port_is_in_range(opp, port))
 				continue;
 
 			// remove top link from list
 			link = t_queue_pop_head_link(list);
 
-			LOCK(&pp->free_list_lock);
-			t_queue_push_tail_link(&pp->free_ports_q, link);
-			free_ports_link(pp, port) = link;
+			LOCK(&opp->free_list_lock);
+			t_queue_push_tail_link(&opp->free_ports_q, link);
+			free_ports_link(opp, port) = link;
 		}
 	}
 }
@@ -802,6 +801,7 @@ static void release_reserved_port(struct port_pool *pp, ports_q *list, unsigned 
 static void release_reserved_ports(socket_port_q *ports) {
 	while (ports->length) {
 		__auto_type p = i_queue_pop_head(ports);
+		close_socket(&p->socket);
 		if (p->links.length)
 			release_reserved_port(p->pp, &p->links, GPOINTER_TO_UINT(p->links.head->data));
 		g_free(p);
@@ -829,7 +829,7 @@ static void __append_free_ports_to_int(struct intf_spec *spec) {
 		return;
 	}
 
-	int port_values[ports_amount];
+	unsigned int *port_values = g_new(unsigned int, ports_amount);
 
 	/* create an array to store the initial values within the range */
 	for (int i = 0; i < ports_amount; i++)
@@ -854,6 +854,8 @@ static void __append_free_ports_to_int(struct intf_spec *spec) {
 		port_values[j] = port_values[count - 1];
 		count--;
 	}
+
+	g_free(port_values);
 }
 // called during single-threaded startup only
 static void __add_intf_rr_1(struct logical_intf *lif, str *name_base, sockfamily_t *fam) {
@@ -949,7 +951,10 @@ static void __interface_append(struct intf_config *ifa, sockfamily_t *fam, bool 
 		// create one if not found
 		if (ifa->port_min == 0 || ifa->port_max == 0 || ifa->port_min > 65535
 				|| ifa->port_max > 65535 || ifa->port_min > ifa->port_max)
-			die("Invalid RTP port range (%d > %d)", ifa->port_min, ifa->port_max);
+		{
+			die("Invalid RTP port range (%u-%u): it must be within 1-65535 and min < max",
+					ifa->port_min, ifa->port_max);
+		}
 
 		spec = g_new0(__typeof(*spec), 1);
 		spec->local_address = ifa->local_address;
@@ -959,13 +964,15 @@ static void __interface_append(struct intf_config *ifa, sockfamily_t *fam, bool 
 
 		mutex_init(&spec->port_pool.free_list_lock);
 
-		/* pre-fill the range of used ports */
+		/* pre-fill the range of free ports */
 		__append_free_ports_to_int(spec);
 
 		for (GList *l = ifa->exclude_ports; l; l = l->next) {
 			unsigned int port = GPOINTER_TO_UINT(l->data);
-			if (port > 65535)
+			if (port > 65535) {
+				ilog(LOG_WARNING, "Ignoring invalid excluded RTP port %u", port);
 				continue;
+			}
 			reserve_port(&spec->port_pool, port);
 		}
 
@@ -991,7 +998,7 @@ static void __interface_append(struct intf_config *ifa, sockfamily_t *fam, bool 
 	ifc->logical = lif;
 	ifc->stats = bufferpool_alloc0(static_bufferpool, sizeof(*ifc->stats));
 
-	t_queue_push_tail(&all_local_interfaces, ifc);
+	i_queue_push_tail(&all_local_interfaces, ifc);
 
 	__insert_local_intf_addr_type(&spec->local_address, ifc);
 	__insert_local_intf_addr_type(&ifc->advertised_address, ifc);
@@ -1033,8 +1040,7 @@ void interfaces_init(intf_config_q *interfaces) {
 }
 
 void interfaces_exclude_port(endpoint_t *e) {
-	for (__auto_type l = all_local_interfaces.head; l; l = l->next) {
-		__auto_type ifa = l->data;
+	IQUEUE_FOREACH(&all_local_interfaces, ifa) {
 		__auto_type spec = ifa->spec;
 		if (e->address.family != spec->local_address.addr.family)
 			continue;
@@ -1117,10 +1123,7 @@ static void release_port_poller(struct socket_port_link *spl, struct poller *pol
 static void release_port(struct socket_port_link *spl) {
 	release_port_poller(spl, NULL);
 }
-static void free_port(struct socket_port_link *spl) {
-	release_port(spl);
-	g_free(spl);
-}
+
 /**
  * Logic responsible for devastating the `ports_to_release` queue.
  * It's being called by main poller.
@@ -1213,7 +1216,6 @@ static bool open_port_link_sockets(socket_port_q *out, struct intf_spec *spec, c
 		if (!add_socket(&spl->socket, port, spec, label)) {
 			/* if something has been left in the `ports_to_engage` queue, release it right away */
 			release_reserved_ports(out);
-			/* ports which are already bound to a socket, will be freed by `free_port()` */
 			return false;
 		}
 	}
@@ -1225,9 +1227,12 @@ struct socket_port_link get_specific_port(unsigned int port,
 {
 	if (!port_is_in_range(&spec->port_pool, port)) {
 		ilog(LOG_DEBUG, "A specific out-of-pool port is requested: '%d'", port);
-		struct socket_port_link spl = {0};
-		add_socket(&spl.socket, port, spec, label);
-		return spl;
+
+		struct socket_port_link spl = { .socket = { .fd = -1 } };
+		if (add_socket(&spl.socket, port, spec, label))
+			return spl;
+
+		return (struct socket_port_link) { .socket = { .fd = -1 } };
 	}
 
 	ilog(LOG_DEBUG, "A specific in-pool port is requested: '%d'", port);
@@ -1377,19 +1382,40 @@ fail:
 	return false;
 }
 
+/**
+ * Like get_consecutive_ports(), but for the ports port ... port + num_ports - 1 exactly,
+ * all or nothing. The ports may be outside of the pool.
+ */
+bool get_specific_ports(socket_port_q *out, unsigned int num_ports, unsigned int port,
+		struct local_intf *loc, const str *label)
+{
+	if (!num_ports || !port || port + num_ports - 1 > 65535) {
+		ilog(LOG_ERR, "Invalid local port %u (%u ports) requested", port, num_ports);
+		return false;
+	}
+
+	for (unsigned int i = 0; i < num_ports; i++) {
+		__auto_type spl = get_specific_port(port + i, loc->spec, label);
+		if (!spl.socket.family) {
+			ilog(LOG_ERR, "Failed to open requested local port %u on interface %s",
+					port + i, sockaddr_print_buf(&loc->spec->local_address.addr));
+			release_reserved_ports(out);
+			return false;
+		}
+		__auto_type splp = g_new(struct socket_port_link, 1);
+		*splp = spl;
+		i_queue_push_tail(out, splp);
+	}
+
+	return true;
+}
+
 bool get_consecutive_ports(socket_port_q *out, unsigned int num_ports, struct local_intf *loc,
 		const str *label)
 {
 	return __get_consecutive_ports(out, num_ports, loc->spec, label);
 }
 
-void free_socket_intf_list(struct socket_intf_list *il) {
-	struct socket_port_link *spl;
-
-	while ((spl = i_queue_pop_head(&il->list)))
-		free_port(spl);
-	g_free(il);
-}
 void free_sfd_intf_list(struct sfd_intf_list *il) {
 	t_queue_clear(&il->list);
 	g_free(il);
@@ -1538,7 +1564,7 @@ static void fill_bundle_pt_stats(kernelize_state *s, struct call_media *bundle, 
 	__auto_type iter = t_hash_table_iter(bundle->pt_media);
 	void *pt;
 	struct call_media *pt_media;
-	while (t_hash_table_iter_next(&iter, &pt, &pt_media)) {
+	while (t_hash_table_iter_next(&iter, &pt, &pt_media) && s->num_payload_types < RTPE_NUM_PAYLOAD_TYPES) {
 		struct packet_stream *pt_ps = get_media_component(pt_media, component);
 		if (!pt_ps)
 			continue; // log as error?
@@ -1582,6 +1608,8 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 		s->non_forwarding = true;
 
 	stream_fd *sfd = stream->selected_sfd;
+	if (!sfd || !sfd->socket.family)
+		return "socket not open";
 
 	ilog(LOG_INFO, "Kernelizing media stream: remote %s%s%s -> local %s",
 			FMT_M(endpoint_print_buf(&stream->endpoint)),
@@ -1590,12 +1618,14 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 	// fill input
 	__auto_type reti = &s->reti.target;
 
-	if (PS_ISSET2(stream, STRICT_SOURCE, MEDIA_HANDOVER)) {
+	reti->stun = MEDIA_ISSET(media, ICE) && media->ice_agent ? 1 : 0;
+
+	if (PS_ISSET2(stream, STRICT_SOURCE, MEDIA_HANDOVER) || reti->stun) {
 		__re_address_translate_ep(&reti->expected_src, MEDIA_ISSET(media, ASYMMETRIC) ? &stream->learned_endpoint : &stream->endpoint);
-		if (PS_ISSET(stream, STRICT_SOURCE))
-			reti->src_mismatch = MSM_DROP;
-		else if (PS_ISSET(stream, MEDIA_HANDOVER))
+		if (PS_ISSET(stream, MEDIA_HANDOVER) || reti->stun)
 			reti->src_mismatch = MSM_PROPAGATE;
+		else if (PS_ISSET(stream, STRICT_SOURCE))
+			reti->src_mismatch = MSM_DROP;
 	}
 
 	__re_address_translate_ep(&reti->local, &sfd->socket.local);
@@ -1603,9 +1633,9 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 	reti->stats = stream->stats_in;
 	reti->rtcp = PS_ISSET(stream, RTCP);
 	reti->dtls = MEDIA_ISSET(media, DTLS);
-	reti->stun = media->ice_agent ? 1 : 0;
 	reti->non_forwarding = s->non_forwarding ? 1 : 0;
 	reti->blackhole = s->blackhole ? 1 : 0;
+	reti->loop_protect = MEDIA_ISSET(media, LOOP_CHECK) ? 1 : 0;
 	reti->rtp_stats = (rtpe_config.measure_rtp
 			|| MEDIA_ISSET(media, RTCP_GEN) || (mqtt_publish_scope() != MPS_NONE)) ? 1 : 0;
 
@@ -1637,6 +1667,9 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 		// nothing to forward
 		s->non_forwarding = true;
 		s->blackhole = true;
+		reti->non_forwarding = 1;
+		reti->decrypt.cipher = REC_NULL;
+		reti->decrypt.hmac = REH_NULL;
 		return NULL;
 	}
 
@@ -1645,8 +1678,8 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 
 	int ret = handler->in->kernel(&reti->decrypt, stream);
 	if (ret) {
-		ilog(LOG_NOTICE, "SRTP not yet negotiated");
-		return NULL;
+		ilog(LOG_NOTICE, "Decryption SRTP not yet negotiated");
+		return "";
 	}
 	if (!reti->decrypt.cipher || !reti->decrypt.hmac)
 		return "decryption cipher or HMAC not supported by kernel module";
@@ -1764,6 +1797,11 @@ static const char *kernelize_target(kernelize_state *s, struct packet_stream *st
 	return NULL;
 }
 
+// the kernel's ssrc_subst cases: echo, transcoding or a fixed egress SSRC
+static bool sink_substitutes_ssrc(struct call_media *in, const struct sink_handler *sh, struct call_media *out) {
+	return MEDIA_ISSET(in, ECHO) || sh->attrs.transcoding || (out && out->fixed_egress_ssrc);
+}
+
 /**
  * The linkage between userspace and kernel module is in the kernelize_one().
  *
@@ -1782,8 +1820,17 @@ static const char *kernelize_one(kernelize_state *s,
 	if (MEDIA_ISSET(sink_media, BLOCK_EGRESS))
 		return NULL;
 
-	if (!sink->endpoint.address.family)
+	/* XXX nested lock, avoid possible deadlock. should be reworked not to
+	 * require a nested lock */
+	if (sink != stream && mutex_trylock(&sink->lock)) {
+		return ""; // indicate deadlock
+	}
+
+	if (!sink->endpoint.address.family) {
+		if (sink != stream)
+			mutex_unlock(&sink->lock);
 		return NULL;
+	}
 
 	if (sink->selected_sfd)
 		ilog(LOG_INFO, "Kernelizing media stream: %s%s%s -> %s | %s -> %s%s%s",
@@ -1798,16 +1845,25 @@ static const char *kernelize_one(kernelize_state *s,
 
 	const struct streamhandler *handler = determine_sink_handler(stream, sink_handler);
 
-	if (!handler->out->kernel)
+	if (!handler->out->kernel) {
+		if (sink != stream)
+			mutex_unlock(&sink->lock);
 		return "protocol not supported by kernel module";
+	}
 
 	__auto_type reti = &s->reti.target;
 
 	// any output at all?
-	if (s->non_forwarding || !sink->selected_sfd)
+	if (s->non_forwarding || !sink->selected_sfd || !sink->selected_sfd->socket.family) {
+		if (sink != stream)
+			mutex_unlock(&sink->lock);
 		return NULL; // no output
-	if (!PS_ISSET(sink, FILLED))
+	}
+	if (!PS_ISSET(sink, FILLED)) {
+		if (sink != stream)
+			mutex_unlock(&sink->lock);
 		return NULL;
+	}
 
 	// fill output struct
 	__auto_type credi = g_new0(struct rtpengine_command_destination, 1);
@@ -1845,15 +1901,8 @@ static const char *kernelize_one(kernelize_state *s,
 
 	}
 
-	if (MEDIA_ISSET(media, ECHO) || sink_handler->attrs.transcoding)
+	if (sink_substitutes_ssrc(media, sink_handler, sink->media))
 		redi->output.ssrc_subst = 1;
-
-	// XXX nested lock, avoid possible deadlock. should be reworked not to
-	// require a nested lock
-	if (sink != stream && mutex_trylock(&sink->lock)) {
-		g_free(credi);
-		return ""; // indicate deadlock
-	}
 
 	__re_address_translate_ep(&redi->output.dst_addr, &sink->endpoint);
 	__re_address_translate_ep(&redi->output.src_addr, &sink->selected_sfd->socket.local);
@@ -1878,7 +1927,14 @@ static const char *kernelize_one(kernelize_state *s,
 		}
 	}
 
-	handler->out->kernel(&redi->output.encrypt, sink);
+	int ret = handler->out->kernel(&redi->output.encrypt, sink);
+	if (ret) {
+		if (sink != stream)
+			mutex_unlock(&sink->lock);
+		g_free(credi);
+		ilog(LOG_NOTICE, "Encryption SRTP not yet negotiated");
+		return NULL;
+	}
 	sink_handler->rtpext->kernel(&redi->output, media, sink_media);
 
 	if (sink != stream)
@@ -1930,13 +1986,15 @@ static void kernelize(struct packet_stream *stream) {
 			return; // nothing to do?
 	}
 
+	LOCK(&call->kernelize_lock);
+
 	while (true) {
 
 	g_auto(kernelize_state) s = {0};
 
 	LOCK(&stream->lock);
 
-	if (!stream->selected_sfd)
+	if (!stream->selected_sfd || !stream->selected_sfd->socket.family)
 		goto no_kernel;
 
 	{
@@ -1950,8 +2008,11 @@ static void kernelize(struct packet_stream *stream) {
 		goto no_kernel;
 	if (!kernel.is_wanted)
 		goto no_kernel;
-	if (!kernel.is_open)
-		goto no_kernel_warn;
+	if (!kernel.is_open) {
+		ilog(LOG_WARNING, "No support for kernel packet forwarding available "
+				"(interface to kernel module not open)");
+		goto no_kernel;
+	}
 	if (MEDIA_ISSET(media, GENERATOR))
 		goto no_kernel;
 	if (ML_ISSET(media->monologue, BLOCK_MEDIA) || CALL_ISSET(call, BLOCK_MEDIA))
@@ -1960,8 +2021,11 @@ static void kernelize(struct packet_stream *stream) {
 		goto no_kernel;
 
 	const char *err = kernelize_target(&s, stream);
-	if (err)
-		ilog(LOG_WARNING, "No support for kernel packet forwarding available (%s)", err);
+	if (err) {
+		if (*err)
+			ilog(LOG_WARNING, "No support for kernel packet forwarding available (%s)", err);
+		goto no_kernel;
+	}
 
 	__auto_type reti = &s.reti.target;
 
@@ -2027,11 +2091,10 @@ static void kernelize(struct packet_stream *stream) {
 
 	return;
 
-no_kernel_warn:
-	ilog(LOG_WARNING, "No support for kernel packet forwarding available "
-			"(interface to kernel module not open)");
 no_kernel:
 	stream->kernel_time_us = rtpe_now;
+	if (stream->selected_sfd)
+		stream->selected_sfd->kernelized = true;
 	PS_SET(stream, NO_KERNEL_SUPPORT);
 	return;
 
@@ -2069,12 +2132,14 @@ struct ssrc_entry_call *__hunt_ssrc_ctx(uint32_t ssrc, struct ssrc_entry_call *l
 void __unkernelize(struct packet_stream *p, const char *reason) {
 	stream_fd *sfd = p->selected_sfd;
 
-	if (!sfd)
+	bool no_supp = PS_CLEAR(p, NO_KERNEL_SUPPORT);
+
+	if (!sfd || !sfd->socket.family)
 		return;
 	if (!sfd->kernelized)
 		return;
 
-	if (kernel.is_open && !PS_ISSET(p, NO_KERNEL_SUPPORT)) {
+	if (kernel.is_open && !no_supp) {
 		ilog(LOG_INFO, "Removing media stream from kernel: local %s (%s)",
 				endpoint_print_buf(&sfd->socket.local),
 				reason);
@@ -2085,7 +2150,6 @@ void __unkernelize(struct packet_stream *p, const char *reason) {
 	}
 
 	sfd->kernelized = false;
-	PS_CLEAR(p, NO_KERNEL_SUPPORT);
 }
 
 
@@ -2311,6 +2375,8 @@ static bool extmap_short_is_valid_data(unsigned int id, size_t len) {
 	// valid ranges for short form?
 	if (id <= 0 || id >= 15)
 		return false;
+	if (len == 0)
+		return false;
 	if (len > 16)
 		return false;
 	return true;
@@ -2523,7 +2589,10 @@ static void __determine_rtpext_handler(struct call_media *in, struct call_media 
 	if (!sh || !out)
 		return;
 
-	if (in->extmap.length || out->extmap.length)
+	/* With `force strip extmap` set on the call, use the extmap printer even
+	 * if no header extensions were negotiated, so that unannounced header
+	 * extensions are removed from forwarded RTP. */
+	if (in->extmap.length || out->extmap.length || CALL_ISSET(out->call, FORCE_STRIP_EXTMAP))
 		sh->rtpext = &rtpext_printer_extmap;
 	else
 		sh->rtpext = &rtpext_printer_copy;
@@ -2567,7 +2636,7 @@ const struct streamhandler *determine_sink_handler(struct packet_stream *in, str
 		must_recrypt = true;
 	else if (ML_ISSET(in->media->monologue, INJECT_DTMF) || (out && ML_ISSET(out->media->monologue, INJECT_DTMF)))
 		must_recrypt = true;
-	else if (sh->attrs.transcoding)
+	else if (sink_substitutes_ssrc(media_in, sh, media_out)) // the header is rewritten: the packet is encrypted anew
 		must_recrypt = true;
 	else if (in->call->recording)
 		must_recrypt = true;
@@ -2604,7 +2673,7 @@ noop:
 static const char *__stream_ssrc_inout(struct packet_stream *ps, uint32_t ssrc,
 		uint32_t output_ssrc,
 		struct ssrc_entry_call **output, struct ssrc_hash *ssrc_hash,
-		const char *label)
+		const char *label, bool is_rtcp)
 {
 	const char *ret = NULL;
 
@@ -2617,7 +2686,7 @@ static const char *__stream_ssrc_inout(struct packet_stream *ps, uint32_t ssrc,
 	mutex_unlock(&ssrc_hash->lock);
 
 	bool created = false;
-	struct ssrc_entry_call *se = first ?: get_ssrc_full(ssrc, ssrc_hash, &created);
+	struct ssrc_entry_call *se = first ?: get_ssrc_full(ssrc, ssrc_hash, &created, !is_rtcp);
 
 	if (created) {
 		ret = "SSRC changed";
@@ -2640,26 +2709,26 @@ static const char *__stream_ssrc_inout(struct packet_stream *ps, uint32_t ssrc,
 // check and update input SSRC pointers
 // returns non-null with reason string if stream should be removed from kernel
 static const char *__stream_ssrc_in(struct packet_stream *in_srtp, uint32_t ssrc_bs,
-		struct ssrc_entry_call **ssrc_in_p, struct ssrc_hash *ssrc_hash)
+		struct ssrc_entry_call **ssrc_in_p, struct ssrc_hash *ssrc_hash, bool is_rtcp)
 {
 	return __stream_ssrc_inout(in_srtp, ntohl(ssrc_bs),
-			0, ssrc_in_p, ssrc_hash, "ingress");
+			0, ssrc_in_p, ssrc_hash, "ingress", is_rtcp);
 }
 // check and update output SSRC pointers
 // returns non-null with reason string if stream should be removed from kernel
 static const char *__stream_ssrc_out(struct packet_stream *out_srtp, uint32_t ssrc_bs,
 		struct ssrc_entry_call *ssrc_in, struct ssrc_entry_call **ssrc_out_p,
 		struct ssrc_hash *ssrc_hash,
-		bool ssrc_change)
+		bool ssrc_change, bool is_rtcp)
 {
 	if (ssrc_change)
 		return __stream_ssrc_inout(out_srtp, ssrc_in->ssrc_map_out,
 				ntohl(ssrc_bs), ssrc_out_p, ssrc_hash,
-				"egress (mapped)");
+				"egress (mapped)", is_rtcp);
 
 	return __stream_ssrc_inout(out_srtp, ntohl(ssrc_bs),
 			0, ssrc_out_p, ssrc_hash,
-			"egress (direct)");
+			"egress (direct)", is_rtcp);
 }
 
 
@@ -2667,14 +2736,18 @@ static const char *__stream_ssrc_out(struct packet_stream *out_srtp, uint32_t ss
 // -1 = packet not handled, proceed;
 // 1 = same as 0, but stream can be kernelized
 static int media_demux_protocols(struct packet_handler_ctx *phc) {
-	if (phc->mp.media->ice_agent && is_stun(&phc->s)) {
-		int stun_ret = stun(&phc->s, phc->mp.sfd, &phc->mp.fsin);
-		if (!stun_ret)
-			return 0;
-		if (stun_ret == 1) {
-			call_media_state_machine(phc->mp.media);
-			return 1;
+	if (is_stun(&phc->s)) {
+		if (phc->mp.media->ice_agent) {
+			int stun_ret = stun(&phc->s, phc->mp.sfd, &phc->mp.fsin);
+			if (!stun_ret)
+				return 0;
+			if (stun_ret == 1) {
+				call_media_state_machine(phc->mp.media);
+				return 1;
+			}
 		}
+		else if (!MEDIA_ISSET(phc->mp.media, PASSTHRU))
+			return 0; // drop
 	}
 
 	// verify packet against ICE checks if present
@@ -2708,36 +2781,19 @@ static int media_demux_protocols(struct packet_handler_ctx *phc) {
 
 
 #if RTP_LOOP_PROTECT
-// returns: 0 = ok, proceed; -1 = duplicate detected, drop packet
-static int media_loop_detect(struct packet_handler_ctx *phc) {
+// returns: true = ok, proceed; false = duplicate detected, drop packet
+static bool media_loop_detect(struct packet_handler_ctx *phc) {
 	LOCK(&phc->mp.stream->lock);
 
-	for (int i = 0; i < RTP_LOOP_PACKETS; i++) {
-		if (phc->mp.stream->lp_buf[i].len != phc->s.len)
-			continue;
-		if (memcmp(phc->mp.stream->lp_buf[i].buf, phc->s.s, MIN(phc->s.len, RTP_LOOP_PROTECT)))
-			continue;
+	bool ret = loop_detect(&phc->mp.stream->loop_protector, phc->s.s, phc->s.len, phc->mp.tv);
 
-		dbg_int("packet dupe");
-		if (phc->mp.stream->lp_count >= RTP_LOOP_MAX_COUNT) {
-			ilog(LOG_WARNING, "More than %d duplicate packets detected, dropping packet from %s%s%s"
-					"to avoid potential loop",
-					RTP_LOOP_MAX_COUNT,
-					FMT_M(endpoint_print_buf(&phc->mp.fsin)));
-			return -1;
-		}
+	if (!ret)
+		ilog(LOG_WARNING, "More than %d duplicate packets detected, dropping packet from %s%s%s"
+				"to avoid potential loop",
+				RTP_LOOP_MAX_COUNT,
+				FMT_M(endpoint_print_buf(&phc->mp.fsin)));
 
-		phc->mp.stream->lp_count++;
-		return 0;
-	}
-
-	/* not a dupe */
-	phc->mp.stream->lp_count = 0;
-	phc->mp.stream->lp_buf[phc->mp.stream->lp_idx].len = phc->s.len;
-	memcpy(phc->mp.stream->lp_buf[phc->mp.stream->lp_idx].buf, phc->s.s, MIN(phc->s.len, RTP_LOOP_PROTECT));
-	phc->mp.stream->lp_idx = (phc->mp.stream->lp_idx + 1) % RTP_LOOP_PACKETS;
-
-	return 0;
+	return ret;
 }
 #endif
 
@@ -2781,7 +2837,7 @@ static void media_packet_reset_media(struct packet_handler_ctx *phc, struct call
 
 	// reset media, stream, sinks, in_srtp
 	phc->mp.media = media;
-	phc->mp.stream = media->streams.head->data;
+	phc->mp.stream = media->streams.head;
 	phc->in_srtp = phc->mp.stream;
 	phc->sinks = &phc->mp.stream->rtp_sinks;
 }
@@ -2858,6 +2914,8 @@ static void rtp_ext_mid_kernel(kernelize_state *s, unsigned int component, struc
 	if (!bundle)
 		return;
 	if (!bundle->extmap_id[RTP_EXT_MID])
+		return;
+	if (!media->extmap_id[RTP_EXT_MID])
 		return;
 	if (bundle->extmap_id[RTP_EXT_MID]->id != media->extmap_id[RTP_EXT_MID]->id)
 		return;
@@ -2958,7 +3016,7 @@ static void media_packet_rtp_in(struct packet_handler_ctx *phc) {
 
 	if (phc->mp.rtp) {
 		unkern = __stream_ssrc_in(phc->in_srtp, phc->mp.rtp->ssrc, &phc->mp.ssrc_in,
-				ssrc_hash);
+				ssrc_hash, false);
 
 		if (G_LIKELY(phc->mp.ssrc_in))
 			payload_tracker_add(&phc->mp.ssrc_in->tracker, phc->payload_type);
@@ -2987,11 +3045,16 @@ static void media_packet_rtp_in(struct packet_handler_ctx *phc) {
 	}
 	else if (phc->rtcp) {
 		unkern = __stream_ssrc_in(phc->in_srtp, phc->mp.rtcp->ssrc, &phc->mp.ssrc_in,
-				ssrc_hash);
+				ssrc_hash, true);
 	}
 
-	if (unkern)
+	if (unkern) {
 		phc->unkernelize = unkern;
+		phc->unkernelize_all = true;
+	}
+
+	if (!phc->mp.ssrc_in)
+		return;
 
 	if (phc->mp.media->bundle) {
 		if (phc->media_set)
@@ -3007,19 +3070,53 @@ static void media_packet_rtp_out(struct packet_handler_ctx *phc, struct sink_han
 
 	const char *unkern = NULL;
 
+	uint32_t fixed_ssrc = phc->mp.ssrc_in ? phc->mp.media_out->fixed_egress_ssrc : 0;
+
+	/* A fixed egress SSRC is just a mapping from the ingress SSRC, so record it
+	 * where every consumer already looks for one. */
+	if (fixed_ssrc)
+		phc->mp.ssrc_in->ssrc_map_out = fixed_ssrc;
+
 	if (G_LIKELY(!phc->rtcp && phc->mp.rtp)) {
 		unkern = __stream_ssrc_out(phc->out_srtp, phc->mp.rtp->ssrc, phc->mp.ssrc_in,
 				&phc->mp.ssrc_out, &phc->mp.media_out->ssrc_hash_out,
-				sh->attrs.transcoding ? true : false);
+				sh->attrs.transcoding || fixed_ssrc, phc->rtcp);
+
+		/* a fixed egress SSRC outlives the ingress SSRC, so carry the
+		 * sequence numbering across a change of source */
+		if (fixed_ssrc) {
+			struct ssrc_entry_call *so = phc->mp.ssrc_out;
+			uint32_t in_ssrc = ntohl(phc->mp.rtp->ssrc);
+			uint16_t seq = ntohs(phc->mp.rtp->seq_num);
+			if (so->fixed_in_ssrc_set && so->fixed_in_ssrc != in_ssrc) {
+				/* the egress sequence counter lives in memory shared with
+				 * the kernel module, so it stays current even while the
+				 * stream is offloaded and userspace sees no packets */
+				uint32_t last = atomic_get_na(&so->stats->ext_seq);
+				/* Nothing counted under this SSRC yet: there is no
+				 * numbering to carry on from, so keep the offset in use.
+				 * Re-basing on an empty counter restarts the sequence at
+				 * 1, which a fixed SSRC makes look like a jump back to
+				 * whoever is downstream. Every plain RTP output keeps the
+				 * egress index (see __sh_noop_index), so an empty counter
+				 * means a leg that has sent nothing yet. */
+				if (last)
+					so->seq_diff = (uint16_t) (last + 1) - seq;
+			}
+			so->fixed_in_ssrc = in_ssrc;
+			so->fixed_in_ssrc_set = true;
+		}
 	}
 	else if (phc->rtcp && phc->mp.rtcp) {
 		unkern = __stream_ssrc_out(phc->out_srtp, phc->mp.rtcp->ssrc, phc->mp.ssrc_in,
 				&phc->mp.ssrc_out, &phc->mp.media_out->ssrc_hash_out,
-				sh->attrs.transcoding ? true : false);
+				sh->attrs.transcoding || fixed_ssrc, phc->rtcp);
 	}
 
-	if (unkern)
+	if (unkern) {
 		phc->unkernelize = unkern;
+		phc->unkernelize_all = true;
+	}
 }
 
 
@@ -3080,7 +3177,7 @@ int media_packet_encrypt(rewrite_func encrypt_func, struct packet_stream *out, s
 	LOCK(&out->lock);
 
 	IQUEUE_FOREACH(&mp->packets_out, p) {
-		if (mp->call->recording && rtpe_config.rec_egress && CALL_ISSET(mp->call, RECORDING_ON)) {
+		if (mp->call->recording && (rtpe_config.rec_egress || rtpe_config.rec_both) && CALL_ISSET(mp->call, RECORDING_ON)) {
 			p->plain = STR_LEN(bufferpool_alloc(media_bufferpool, p->s.len), p->s.len);
 			memcpy(p->plain.s, p->s.s, p->s.len);
 			p->plain_free_func = bufferpool_unref;
@@ -3134,6 +3231,8 @@ static bool media_packet_address_check(struct packet_handler_ctx *phc)
 		return false;
 	}
 
+	bool has_ice = MEDIA_ISSET(phc->mp.media, ICE) && phc->mp.media->ice_agent;
+
 	// GH #697 - apparent Asterisk bug where it sends stray RTCP to the RTP port.
 	// work around this by detecting this situation and ignoring the packet for
 	// confirmation purposes when needed. This is regardless of whether rtcp-mux
@@ -3147,14 +3246,12 @@ static bool media_packet_address_check(struct packet_handler_ctx *phc)
 		}
 	}
 
-	PS_SET(phc->mp.stream, RECEIVED);
-
 	endpoint_t *update_endpoint = &phc->mp.stream->endpoint;
 	// don't update the "to" address endpoint for asymmetric streams
 	if (MEDIA_ISSET(phc->mp.media, ASYMMETRIC))
 		update_endpoint = &phc->mp.stream->learned_endpoint;
 
-	if (phc->mp.stream->el_flags == EL_OFF)
+	if (phc->mp.stream->el_flags == EL_OFF || has_ice)
 		phc->mp.sfd->confirmed = true;
 
 	/* confirm sinks for unidirectional streams in order to kernelize */
@@ -3166,13 +3263,28 @@ static bool media_packet_address_check(struct packet_handler_ctx *phc)
 		}
 	}
 
+	/* wait at least 3 seconds after last signal before committing to a particular
+	 * endpoint address */
+	bool wait_time = false;
+	if (!phc->mp.call->last_signal_us || rtpe_now <= phc->mp.call->last_signal_us + 3000000LL)
+		wait_time = true;
+
 	/* if we have already updated the endpoint in the past ... */
 	if (phc->mp.sfd->confirmed) {
 		/* see if we need to compare the source address with the known endpoint */
-		if (PS_ISSET2(phc->mp.stream, STRICT_SOURCE, MEDIA_HANDOVER)) {
-			bool matched = memcmp(&phc->mp.fsin, update_endpoint, sizeof(phc->mp.fsin)) == 0;
+		if (PS_ISSET2(phc->mp.stream, STRICT_SOURCE, MEDIA_HANDOVER) || has_ice) {
+			bool matched = memcmp(&phc->mp.fsin, update_endpoint, sizeof(phc->mp.fsin)) == 0
+				&& phc->mp.sfd == phc->mp.stream->selected_sfd;
 
-			if (!matched && PS_ISSET(phc->mp.stream, MEDIA_HANDOVER)) {
+			if (!matched && has_ice) {
+				// rate-limit for ICE to avoid rapid flip-flop
+				if (wait_time)
+					matched = true;
+				else
+					phc->mp.call->last_signal_us = rtpe_now;
+			}
+
+			if (!matched && (PS_ISSET(phc->mp.stream, MEDIA_HANDOVER) || has_ice)) {
 				/* out_lock remains locked */
 				ilog(LOG_INFO | LOG_FLAG_LIMIT, "Peer address changed to %s%s%s",
 						FMT_M(endpoint_print_buf(&phc->mp.fsin)));
@@ -3186,17 +3298,21 @@ static bool media_packet_address_check(struct packet_handler_ctx *phc)
 			// try some other options before dropping
 			if (!matched && !MEDIA_ISSET(phc->mp.media, ASYMMETRIC))
 				matched = memcmp(&phc->mp.fsin, &phc->orig_stream->endpoint,
-						sizeof(phc->mp.fsin)) == 0;
+						sizeof(phc->mp.fsin)) == 0
+					&& phc->mp.sfd == phc->mp.stream->selected_sfd;
 			if (!matched)
 				matched = memcmp(&phc->mp.fsin, &phc->orig_stream->learned_endpoint,
-						sizeof(phc->mp.fsin)) == 0;
+						sizeof(phc->mp.fsin)) == 0
+					&& phc->mp.sfd == phc->mp.stream->selected_sfd;
 
 			if (!matched && PS_ISSET(phc->mp.stream, STRICT_SOURCE)) {
 				ilog(LOG_INFO | LOG_FLAG_LIMIT, "Drop due to strict-source attribute; "
-						"got %s%s%s, "
-						"expected %s%s%s",
+						"got %s%s%s -> %s, "
+						"expected %s%s%s -> %s",
 					FMT_M(endpoint_print_buf(&phc->mp.fsin)),
-					FMT_M(endpoint_print_buf(update_endpoint)));
+					endpoint_print_buf(&phc->mp.sfd->socket.local),
+					FMT_M(endpoint_print_buf(update_endpoint)),
+					endpoint_print_buf(&phc->mp.stream->selected_sfd->socket.local));
 				atomic64_inc_na(&phc->mp.stream->stats_in->errors);
 				atomic64_inc_na(&phc->mp.sfd->local_intf->stats->in.errors);
 				ret = true;
@@ -3206,15 +3322,9 @@ static bool media_packet_address_check(struct packet_handler_ctx *phc)
 		return ret;
 	}
 
-	/* wait at least 3 seconds after last signal before committing to a particular
-	 * endpoint address */
-	bool wait_time = false;
-	if (!phc->mp.call->last_signal_us || rtpe_now <= phc->mp.call->last_signal_us + 3000000LL)
-		wait_time = true;
-
 	const struct endpoint *use_endpoint_confirm = &phc->mp.fsin;
 
-	if (phc->mp.stream->el_flags == EL_IMMEDIATE)
+	if (phc->mp.stream->el_flags == EL_IMMEDIATE || has_ice)
 		goto confirm_now;
 
 	if (phc->mp.stream->el_flags == EL_HEURISTIC
@@ -3406,6 +3516,22 @@ void media_packet_release(struct media_packet *mp) {
 }
 
 
+// gives a sink its own copy of the packet to rewrite, with the header, payload and extensions pointing into it
+static void media_packet_sink_copy(struct media_packet *mp, GQueue *free_list) {
+	char *buf = bufferpool_alloc(media_bufferpool, mp->raw.len + RTP_BUFFER_TAIL_ROOM);
+	memcpy(buf, mp->raw.s, mp->raw.len);
+	g_queue_push_tail(free_list, buf);
+	if (mp->rtp)
+		mp->rtp = (void *) (buf + ((char *) mp->rtp - mp->raw.s));
+	if (mp->rtcp)
+		mp->rtcp = (void *) (buf + ((char *) mp->rtcp - mp->raw.s));
+	if (mp->payload.s)
+		mp->payload.s = buf + (mp->payload.s - mp->raw.s);
+	if (mp->extensions.s)
+		mp->extensions.s = buf + (mp->extensions.s - mp->raw.s);
+	mp->raw.s = buf;
+}
+
 static int media_packet_queue_dup(codec_packet_q *q) {
 	IQUEUE_FOREACH(q, p) {
 		if (p->free_func) // nothing to do, already private
@@ -3470,8 +3596,6 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 	if (!phc->mp.stream->selected_sfd)
 		goto out;
 
-	CALL_CLEAR(phc->mp.call, FOREIGN_MEDIA);
-
 	if (CALL_ISSET(phc->mp.call, DROP_TRAFFIC))
 		goto drop;
 
@@ -3479,14 +3603,16 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 	if (stun_ret == 0) // packet processed
 		goto out;
 	if (stun_ret == 1) {
-		media_packet_kernel_check(phc);
+		phc->kernelize = true;
+		phc->unkernelize_subscriptions = true;
+		phc->unkernelize = "ICE negotiation event";
+		phc->update = true;
 		goto drop;
 	}
 
-
 #if RTP_LOOP_PROTECT
 	if (MEDIA_ISSET(phc->mp.media, LOOP_CHECK)) {
-		if (media_loop_detect(phc))
+		if (!media_loop_detect(phc))
 			goto out;
 	}
 #endif
@@ -3509,6 +3635,11 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 
 	if (media_packet_address_check(phc))
 		goto drop;
+
+	// only media we accept ends the grace period after a takeover
+	CALL_CLEAR(phc->mp.call, FOREIGN_MEDIA);
+
+	PS_SET(phc->mp.stream, RECEIVED);
 
 	if (rtpe_config.active_switchover && IS_FOREIGN_CALL(phc->mp.call))
 		call_make_own_foreign(phc->mp.call, false);
@@ -3553,7 +3684,8 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 	}
 
 	// If recording pcap dumper is set, then we record the call.
-	if (phc->mp.call->recording && !rtpe_config.rec_egress)
+	phc->mp.recording_egress = false;
+	if (phc->mp.call->recording && (!rtpe_config.rec_egress || rtpe_config.rec_both))
 		dump_packet(&phc->mp, &phc->s);
 
 	phc->mp.raw = phc->s;
@@ -3568,17 +3700,31 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 	atomic64_add_na(&phc->mp.stream->stats_in->bytes, phc->s.len);
 	atomic64_inc_na(&phc->mp.sfd->local_intf->stats->in.packets);
 	atomic64_add_na(&phc->mp.sfd->local_intf->stats->in.bytes, phc->s.len);
-	atomic64_set(&phc->mp.stream->last_packet_us, rtpe_now);
+	atomic64_set(&phc->mp.stream->last_packet_us, phc->mp.tv);
 	RTPE_STATS_INC(packets_user);
 	RTPE_STATS_ADD(bytes_user, phc->s.len);
 
 	///////////////// EGRESS HANDLING
 
-	str orig_raw = STR_NULL;
+	// the handlers may rewrite the packet in place, but we may have multiple outputs: every sink
+	// starts from the packet as received and gets its own copy of it unless it's the last one
+	const str orig_raw = phc->mp.raw;
+	struct rtp_header *const orig_rtp = phc->mp.rtp;
+	struct rtcp_packet *const orig_rtcp = phc->mp.rtcp;
+	const str orig_payload = phc->mp.payload;
+	const str orig_extensions = phc->mp.extensions;
 
 	for (__auto_type sh_link = phc->sinks->head; sh_link; sh_link = sh_link->next) {
 		struct sink_handler *sh = sh_link->data;
 		struct packet_stream *sink = sh->bundle_sink;
+
+		phc->mp.raw = orig_raw;
+		phc->mp.rtp = orig_rtp;
+		phc->mp.rtcp = orig_rtcp;
+		phc->mp.payload = orig_payload;
+		phc->mp.extensions = orig_extensions;
+		if (sh_link->next)
+			media_packet_sink_copy(&phc->mp, &free_list);
 
 		// this sets rtcp, in_srtp, out_srtp, media_out, and sink
 		media_packet_rtcp_mux(phc, sh);
@@ -3591,16 +3737,6 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 		if (phc->rtcp) {
 			phc->rtcp_discard = false;
 			handler_ret = -1;
-			// these functions may do in-place rewriting, but we may have multiple
-			// outputs - make a copy if this isn't the last sink
-			if (sh_link->next) {
-				if (!orig_raw.s)
-					orig_raw = phc->mp.raw;
-				char *buf = bufferpool_alloc(media_bufferpool, orig_raw.len + RTP_BUFFER_TAIL_ROOM);
-				memcpy(buf, orig_raw.s, orig_raw.len);
-				phc->mp.raw.s = buf;
-				g_queue_push_tail(&free_list, buf);
-			}
 			if (do_rtcp_parse(phc))
 				goto out;
 			if (phc->rtcp_discard)
@@ -3635,6 +3771,10 @@ static int stream_packet(struct packet_handler_ctx *phc) {
 				goto err_next;
 		}
 		else {
+			/* the real media from another party may end a `stop-on-ingress` playback */
+			if (phc->mp.rtp && phc->mp.media_out->monologue != phc->mp.media->monologue)
+				media_player_check_stop_on_ingress(phc->mp.media_out);
+
 			struct codec_handler *transcoder = codec_handler_get(phc->mp.media, phc->payload_type,
 					phc->mp.media_out, sh);
 			// this transfers the packet from 's' to 'packets_out'
@@ -3736,18 +3876,21 @@ next:
 		ssrc_entry_release(phc->mp.ssrc_out);
 	}
 
-	///////////////// INGRESS POST-PROCESSING HANDLING
-
-	if (phc->unkernelize) // for RTCP packet index updates
-		unkernelize(phc->mp.stream, phc->unkernelize);
-	if (phc->kernelize)
-		media_packet_kernel_check(phc);
-
 drop:
 	ret = 0;
 	handler_ret = 0;
 
 out:
+	if (phc->unkernelize) {
+		if (phc->unkernelize_all)
+			IQUEUE_FOREACH(&phc->mp.media->streams, ps)
+				unkernelize(ps, phc->unkernelize);
+		else
+			unkernelize(phc->mp.stream, phc->unkernelize);
+	}
+	if (phc->kernelize)
+		media_packet_kernel_check(phc);
+
 	if (phc->unconfirm) {
 		stream_unconfirm(phc->mp.stream, "peer address unconfirmed");
 		unconfirm_sinks(&phc->mp.stream->rtp_sinks, "peer address unconfirmed");
@@ -3756,10 +3899,8 @@ out:
 	if (phc->unkernelize_subscriptions) {
 		IQUEUE_FOREACH(&phc->mp.media->media_subscriptions, ms) {
 			__auto_type sub_media = ms->media;
-			for (__auto_type m = sub_media->streams.head; m; m = m->next) {
-				struct packet_stream *sub_ps = m->data;
+			IQUEUE_FOREACH(&sub_media->streams, sub_ps)
 				unkernelize(sub_ps, "subscriptions modified");
-			}
 		}
 	}
 
@@ -3834,6 +3975,10 @@ static void stream_fd_readable(int fd, void *p) {
 				"discarding packet", strikes);
 		// Polling is edge-triggered so we won't immediately get here again.
 		// We could remove ourselves from the poller though. Maybe call stream_fd_closed?
+
+		// reset active_read_events to let other threads know
+		// there is no one handling this socket
+		g_atomic_int_set(&sfd->active_read_events, 0);
 		return;
 	}
 
@@ -3963,8 +4108,14 @@ void stream_fd_kernel_input(stream_fd *sfd, char *buf, size_t len,
 }
 
 
+static void send_q_free_entry(struct uring_req_sendmsg *req) {
+	uring_req_release(&req->req);
+	uring_methods.dup_free(&req->req);
+}
+
 
 static void stream_fd_free(stream_fd *f) {
+	t_queue_clear_full(&f->send_q, send_q_free_entry);
 	release_port(&f->spl);
 	crypto_cleanup(&f->crypto);
 	dtls_connection_cleanup(&f->dtls);
@@ -3974,6 +4125,48 @@ static void stream_fd_free(stream_fd *f) {
 
 	bufferpool_unref(f);
 }
+
+
+static void stream_fd_writeable(int fd, void *p) {
+	stream_fd *sfd = p;
+	call_t *ca = sfd->call;
+	if (!ca)
+		return;
+
+	rwlock_lock_r(&ca->master_lock);
+
+	__auto_type ps = sfd->stream;
+
+	if (sfd->socket.fd != fd || !ps) {
+		rwlock_unlock_r(&ca->master_lock);
+		return;
+	}
+
+	log_info_stream_fd(sfd);
+
+	LOCK(&ps->lock);
+
+	while (sfd->send_q.length) {
+		__auto_type req = t_queue_pop_head(&sfd->send_q);
+		ssize_t ret = uring_methods.sendmsg(&sfd->socket, req);
+		if (ret < 0) {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) {
+				rtpe_poller_blocked(sfd->poller, GINT_TO_POINTER(sfd->socket.fd));
+				t_queue_push_head(&sfd->send_q, req);
+				break;
+			}
+			else {
+				ilog(LOG_WARN | LOG_FLAG_LIMIT, "Error returned from OS while sending media packet: %s",
+						strerror(errno));
+				send_q_free_entry(req);
+			}
+		}
+	}
+
+	rwlock_unlock_r(&ca->master_lock);
+	log_info_pop();
+}
+
 
 stream_fd *stream_fd_new(struct socket_port_link *spl, call_t *call, struct local_intf *lif) {
 	stream_fd *sfd;
@@ -3990,9 +4183,10 @@ stream_fd *stream_fd_new(struct socket_port_link *spl, call_t *call, struct loca
 	dbg_int("stream_fd_new localport=%d", sfd->socket.local.port);
 
 	ZERO(pi);
-	pi.fd = sfd->socket.fd;
+	pi.u.fd = sfd->socket.fd;
 	pi.obj = &sfd->obj;
 	pi.readable = stream_fd_readable;
+	pi.writeable = stream_fd_writeable;
 	pi.recv = stream_fd_recv;
 	pi.closed = stream_fd_closed;
 
@@ -4069,11 +4263,6 @@ void play_buffered(struct jb_packet *cp) {
 void interfaces_free(void) {
 	struct local_intf *ifc;
 
-	while ((ifc = t_queue_pop_head(&all_local_interfaces))) {
-		free(ifc->ice_foundation.s);
-		bufferpool_unref(ifc->stats);
-	}
-
 	t_hash_table_destroy(__logical_intf_name_family_hash);
 
 	__auto_type l_iter = t_hash_table_iter(__local_intf_addr_type_hash);
@@ -4114,6 +4303,12 @@ void interfaces_free(void) {
 			t_queue_clear(&lif->list);
 			g_free(lif);
 		}
+	}
+
+	while ((ifc = i_queue_pop_head(&all_local_interfaces))) {
+		free(ifc->ice_foundation.s);
+		bufferpool_unref(ifc->stats);
+		g_free(ifc);
 	}
 
 	t_hash_table_destroy_ptr(&local_media_socket_endpoints);
@@ -4186,8 +4381,7 @@ const str *resolve_interface_from_peer_ip(const str *peer_ip) {
 	close_socket(&sock);
 
 	/* find first matching interface (loop preserves config ordering) */
-	for (__auto_type l = all_local_interfaces.head; l; l = l->next) {
-		struct local_intf *lif = l->data;
+	IQUEUE_FOREACH(&all_local_interfaces, lif) {
 		if (sockaddr_eq(&local_addr, &lif->spec->local_address.addr))
 			return &lif->logical->name;
 	}

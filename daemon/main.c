@@ -33,6 +33,7 @@
 #include "call.h"
 #include "kernel.h"
 #include "redis.h"
+#include "redis_sentinel.h"
 #include "sdp.h"
 #include "dtls.h"
 #include "call_interfaces.h"
@@ -105,6 +106,8 @@ struct rtpengine_config rtpe_config = {
 	.redis_write_db = -1,
 	.redis_allowed_errors = -1,
 	.redis_connect_timeout = 1000,
+	.redis_reconnect_pause = 1000,
+	.redis_reconnect_slow = 100,
 	.media_num_threads = -1,
 	.dtls_rsa_key_size = 2048,
 	.dtls_mtu = 1200, // chrome default mtu
@@ -568,14 +571,19 @@ static bool if_addr_parse(intf_config_q *q, char *s, struct ifaddrs *ifas) {
 
 /**
  * Sets hostname and auth.
+ * With the keyword "sentinel" instead of IP:PORT, sets *sentinel and leaves
+ * the endpoint and hostname unset.
  */
-static int redis_ep_parse(endpoint_t *ep, int *db, char **hostname, char **auth, const char *auth_env, char *s) {
+static int redis_ep_parse(endpoint_t *ep, int *db, char **hostname, char **auth, const char *auth_env,
+		gboolean *sentinel, char *s)
+{
 	char *sl, *sp;
 	long l;
 
 	/* ensure to have pointers nulled */
 	*auth = NULL;
 	*hostname = NULL;
+	*sentinel = false;
 
 	sl = strrchr(s, '@');
 	if (sl) {
@@ -598,6 +606,11 @@ static int redis_ep_parse(endpoint_t *ep, int *db, char **hostname, char **auth,
 		if (*sl != 0 || l < 0)
 			goto error;
 		*db = l;
+	}
+
+	if (!strcmp(s, "sentinel")) {
+		*sentinel = true;
+		return 0;
 	}
 
 	/* copy for the case with re-resolve during re-connections */
@@ -717,6 +730,11 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 	g_autoptr(char) redisps = NULL;
 	g_autoptr(char) redisps_write = NULL;
 	g_autoptr(char) redisps_subscribe = NULL;
+	g_autoptr(char) redis_sentinels = NULL;
+	g_autoptr(char) redis_sentinel_master = NULL;
+	int redis_sentinel_interval = -1;
+	int redis_resync_delete_window = -1;
+	int redis_resync_delete_max = -1;
 	g_autoptr(char) log_facility_cdr_s = NULL;
 	g_autoptr(char) log_facility_rtcp_s = NULL;
 	g_autoptr(char) log_facility_dtmf_s = NULL;
@@ -754,6 +772,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 	g_autoptr(char) templates_section = NULL;
 	g_autoptr(char) interfaces_config = NULL;
 	g_autoptr(char) transcode_config = NULL;
+	g_autoptr(char) ssrc_reporting = NULL;
 	int silent_timeout = 0;
 	int timeout = 0;
 	int final_timeout = 0;
@@ -809,6 +828,20 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 		{ "redis-write",'w', 0, G_OPTION_ARG_STRING,    &redisps_write, "Connect to Redis write database",      "[PW@]IP:PORT/INT"       },
 		{ "redis-subscribe", 0, 0, G_OPTION_ARG_STRING, &redisps_subscribe, "Connect to Redis subscribe database",      "[PW@]IP:PORT[/INT]"       },
 		{ "redis-resolve-on-reconnect", 0,0,	G_OPTION_ARG_NONE,	&rtpe_config.redis_resolve_on_reconnect,	"Re-resolve given FQDN on each re-connect to the redis server.",	NULL },
+		{ "redis-repair-writes", 0,0,	G_OPTION_ARG_NONE,	&rtpe_config.redis_repair_writes,	"Write again the calls whose Redis writes were refused or skipped",	NULL },
+		{ "redis-resync-on-master-change", 0,0,	G_OPTION_ARG_NONE,	&rtpe_config.redis_resync_on_master_change,	"After a Redis master change, write own calls and recent deletions again",	NULL },
+		{ "redis-resync-delete-window", 0, 0, G_OPTION_ARG_INT,	&redis_resync_delete_window,	"How long, in milliseconds, own deletions are remembered for a Redis resync",	"INT" },
+		{ "redis-resync-delete-max", 0, 0, G_OPTION_ARG_INT,	&redis_resync_delete_max,	"How many own deletions are remembered for a Redis resync, at most",	"INT" },
+		{ "redis-sentinel", 0, 0, G_OPTION_ARG_STRING,	&redis_sentinels,	"Redis Sentinels to ask for the master, for the roles given as 'sentinel'",	"[PW@]IP:PORT[,IP:PORT...]" },
+		{ "redis-sentinel-master", 0, 0, G_OPTION_ARG_STRING,	&redis_sentinel_master,	"Name of the master monitored by Redis Sentinel",	"STRING" },
+		{ "redis-sentinel-interval", 0, 0, G_OPTION_ARG_INT,	&redis_sentinel_interval,	"How often to ask Redis Sentinel for the master, in milliseconds",	"INT" },
+#ifdef HAVE_HIREDIS_SSL
+		{ "redis-cafile", 0, 0, G_OPTION_ARG_FILENAME,	&rtpe_config.redis_cafile,	"CA file for TLS to Redis and Redis Sentinel",	"FILE" },
+		{ "redis-capath", 0, 0, G_OPTION_ARG_FILENAME,	&rtpe_config.redis_capath,	"CA path for TLS to Redis and Redis Sentinel",	"PATH" },
+		{ "redis-certfile", 0, 0, G_OPTION_ARG_FILENAME,	&rtpe_config.redis_certfile,	"Client certificate file for TLS to Redis",	"FILE" },
+		{ "redis-keyfile", 0, 0, G_OPTION_ARG_FILENAME,	&rtpe_config.redis_keyfile,	"Client key file for TLS to Redis",	"FILE" },
+		{ "redis-tls-server-name", 0, 0, G_OPTION_ARG_STRING,	&rtpe_config.redis_tls_server_name,	"Name to expect in the certificates of the Redis servers, instead of their address",	"NAME" },
+#endif
 		{ "redis-num-threads", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_num_threads, "Number of Redis restore threads",      "INT"       },
 		{ "redis-expires", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_expires_secs, "Expire time in seconds for redis keys",      "INT"       },
 		{ "no-redis-required", 'q', 0, G_OPTION_ARG_NONE, &rtpe_config.no_redis_required, "Start no matter of redis connection state", NULL },
@@ -816,6 +849,8 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 		{ "redis-disable-time", 0, 0, G_OPTION_ARG_INT, &redis_disable_time,	"Number of seconds redis communication is disabled because of errors", "INT" },
 		{ "redis-cmd-timeout", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_cmd_timeout, "Sets a timeout in milliseconds for redis commands", "INT" },
 		{ "redis-connect-timeout", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_connect_timeout, "Sets a timeout in milliseconds for redis connections", "INT" },
+		{ "redis-reconnect-pause", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_reconnect_pause, "Milliseconds without Redis reconnect attempts after a slow or wrong-role failure", "INT" },
+		{ "redis-reconnect-slow", 0, 0, G_OPTION_ARG_INT, &rtpe_config.redis_reconnect_slow, "A failed Redis reconnect attempt taking this many milliseconds or more is followed by the pause", "INT" },
 		{ "redis-format", 0, 0,	G_OPTION_ARG_STRING, &redis_format,		"Format for persistent storage in Redis/KeyDB", "native|bencode|JSON" },
 		{ "subscribe-keyspace", 'k', 0, G_OPTION_ARG_STRING_ARRAY,&ks_a,	"Subscription keyspace list",	"INT INT ..."},
 		{ "redis-tcp-keepalive-time",0,0,G_OPTION_ARG_INT,&rtpe_config.redis_tcp_keepalive_time,"Positive value sets tcp_keepalive_time for redis connections", "INT" },
@@ -842,6 +877,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 #endif
 		{ "log-format",	0, 0,	G_OPTION_ARG_STRING,	&log_format,	"Log prefix format",		"default|parsable"},
 		{ "xmlrpc-format",'x', 0, G_OPTION_ARG_INT,	&rtpe_config.fmt,	"XMLRPC timeout request format to use. 0: SEMS DI, 1: call-id only, 2: Kamailio",	"INT"	},
+		{ "lightweight",0,0,	G_OPTION_ARG_NONE,	&rtpe_config.lightweight,	"Decrease use of memory arenas",	NULL	},
 		{ "num-threads",  0, 0, G_OPTION_ARG_INT,	&rtpe_config.num_threads,	"Number of worker threads to create",	"INT"	},
 		{ "media-num-threads",  0, 0, G_OPTION_ARG_INT,	&rtpe_config.media_num_threads,	"Number of worker threads for media playback",	"INT"	},
 		{ "kernel-num-threads", 0, 0, G_OPTION_ARG_INT,	&rtpe_config.kernel_num_threads,"Number of worker threads for kernel RTP",	"INT"	},
@@ -866,6 +902,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 		{ "recording-method",0, 0, G_OPTION_ARG_STRING,	&rtpe_config.rec_method,	"Strategy for call recording",		"pcap|proc|all"	},
 		{ "recording-format",0, 0, G_OPTION_ARG_STRING,	&rtpe_config.rec_format,	"File format for stored pcap files",	"raw|eth"	},
 		{ "record-egress",0, 0, G_OPTION_ARG_NONE,	&rtpe_config.rec_egress,	"Recording egress media instead of ingress",	NULL	},
+		{ "record-both",0, 0, G_OPTION_ARG_NONE,	&rtpe_config.rec_both,	"Record both ingress and egress media",	NULL	},
 #ifdef HAVE_LIBIPTC
 		{ "iptables-chain",0,0,	G_OPTION_ARG_STRING,	&rtpe_config.iptables_chain,"Add explicit firewall rules to this iptables chain","STRING" },
 #endif
@@ -955,6 +992,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 #endif
 		{ "mos",0,0,		G_OPTION_ARG_STRING_ARRAY,&mos_options,		"MOS calculation options",		"CQ|LQ"},
 		{ "measure-rtp",0,0,	G_OPTION_ARG_NONE,	&rtpe_config.measure_rtp,"Enable measuring RTP statistics and VoIP metrics",NULL},
+		{ "ssrc-reporting",0,0,	G_OPTION_ARG_STRING,	&ssrc_reporting,	"Format of SSRC stats returned by delete/query","full|inline|global|none"},
 #ifdef SO_INCOMING_CPU
 		{ "socket-cpu-affinity",0,0,G_OPTION_ARG_INT,	&rtpe_config.cpu_affinity,"CPU affinity for media sockets","INT"},
 #endif
@@ -1080,14 +1118,21 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 					});
 			exit(xv);
 		}
-		if (nftables_start)
+		if (nftables_start) {
+			g_free(nftables_shutdown(rtpe_config.nftables_chain, rtpe_config.nftables_base_chain,
+					(nftables_args) {
+						.table = rtpe_config.kernel_table,
+						.family = rtpe_config.nftables_family,
+					}));
 			err = nftables_setup(rtpe_config.nftables_chain, rtpe_config.nftables_base_chain,
 					(nftables_args) {
 						.table = rtpe_config.kernel_table,
 						.append = rtpe_config.nftables_append,
 						.family = rtpe_config.nftables_family,
 						.xtables = rtpe_config.xtables,
+						.may_exist = true,
 					});
+		}
 		else // nftables_stop
 			err = nftables_shutdown(rtpe_config.nftables_chain, rtpe_config.nftables_base_chain,
 					(nftables_args) {
@@ -1253,6 +1298,10 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 	rtpe_config.redis_disable_time_us = redis_disable_time * 1000000LL;
 	if (rtpe_config.redis_disable_time_us < 0)
 		die("Invalid negative redis-disable-time");
+	if (rtpe_config.redis_reconnect_pause < 0)
+		die("Invalid negative redis-reconnect-pause");
+	if (rtpe_config.redis_reconnect_slow < 0)
+		die("Invalid negative redis-reconnect-slow");
 
 	rtpe_config.mqtt_publish_interval_us = mqtt_publish_interval * 1000LL;
 	if (rtpe_config.mqtt_publish_interval_us < 0)
@@ -1276,7 +1325,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 
 	if (redisps) {
 		if (redis_ep_parse(&rtpe_config.redis_ep, &rtpe_config.redis_db, &rtpe_config.redis_hostname,
-				&rtpe_config.redis_auth, "RTPENGINE_REDIS_AUTH_PW", redisps))
+				&rtpe_config.redis_auth, "RTPENGINE_REDIS_AUTH_PW", &rtpe_config.redis_via_sentinel, redisps))
 		{
 			die("Invalid Redis endpoint [IP:PORT/INT] '%s' (--redis)", redisps);
 		}
@@ -1284,7 +1333,8 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 
 	if (redisps_write) {
 		if (redis_ep_parse(&rtpe_config.redis_write_ep, &rtpe_config.redis_write_db, &rtpe_config.redis_write_hostname,
-					&rtpe_config.redis_write_auth, "RTPENGINE_REDIS_WRITE_AUTH_PW", redisps_write))
+					&rtpe_config.redis_write_auth, "RTPENGINE_REDIS_WRITE_AUTH_PW", &rtpe_config.redis_write_via_sentinel,
+					redisps_write))
 		{
 			die("Invalid Redis endpoint [IP:PORT/INT] '%s' (--redis-write)", redisps_write);
 		}
@@ -1292,13 +1342,64 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 
 	if (redisps_subscribe)
 		if (redis_ep_parse(&rtpe_config.redis_subscribe_ep, &rtpe_config.redis_subscribe_db, &rtpe_config.redis_subscribe_hostname,
-					&rtpe_config.redis_subscribe_auth,"RTPENGINE_REDIS_SUBSCRIBE_AUTH_PW", redisps_subscribe))
+					&rtpe_config.redis_subscribe_auth,"RTPENGINE_REDIS_SUBSCRIBE_AUTH_PW", &rtpe_config.redis_subscribe_via_sentinel,
+					redisps_subscribe))
 		{
 			rtpe_config.redis_subscribe_db = -1;
 			if (redis_ep_parse(&rtpe_config.redis_subscribe_ep, NULL, &rtpe_config.redis_subscribe_hostname,
-						&rtpe_config.redis_subscribe_auth,"RTPENGINE_REDIS_SUBSCRIBE_AUTH_PW", redisps_subscribe))
+						&rtpe_config.redis_subscribe_auth,"RTPENGINE_REDIS_SUBSCRIBE_AUTH_PW", &rtpe_config.redis_subscribe_via_sentinel,
+						redisps_subscribe))
 				die("Invalid Redis endpoint [IP:PORT/INT] '%s' (--redis-subscribe)", redisps_subscribe);
 		}
+
+	if (rtpe_config.redis_via_sentinel || rtpe_config.redis_write_via_sentinel
+			|| rtpe_config.redis_subscribe_via_sentinel)
+	{
+		if (!redis_sentinels)
+			die("A Redis endpoint is 'sentinel', but --redis-sentinel is not set");
+		if (!redis_sentinel_master)
+			die("--redis-sentinel-master must be set with --redis-sentinel");
+		if (redis_sentinel_interval == -1)
+			redis_sentinel_interval = 1000;
+		if (redis_sentinel_interval <= 0)
+			die("Invalid --redis-sentinel-interval (must be a positive number of milliseconds)");
+		rtpe_config.redis_sentinel_interval = redis_sentinel_interval;
+		rtpe_redis_sentinel = redis_sentinel_new(redis_sentinels, redis_sentinel_master,
+				"RTPENGINE_REDIS_SENTINEL_AUTH_PW");
+		if (!rtpe_redis_sentinel)
+			die("Invalid Redis Sentinel list [PW@]IP:PORT[,IP:PORT...] '%s' (--redis-sentinel)",
+					redis_sentinels);
+	}
+	else if (redis_sentinels || redis_sentinel_master || redis_sentinel_interval != -1)
+		die("--redis-sentinel, --redis-sentinel-master or --redis-sentinel-interval is set, "
+				"but no Redis endpoint is 'sentinel'");
+
+#ifdef HAVE_HIREDIS_SSL
+	if (rtpe_config.redis_cafile || rtpe_config.redis_capath || rtpe_config.redis_certfile
+			|| rtpe_config.redis_keyfile || rtpe_config.redis_tls_server_name)
+	{
+		if (!rtpe_config.redis_cafile && !rtpe_config.redis_capath)
+			die("Redis TLS needs --redis-cafile or --redis-capath");
+		if (!rtpe_config.redis_certfile != !rtpe_config.redis_keyfile)
+			die("--redis-certfile and --redis-keyfile must be given together");
+	}
+#endif
+
+	if (rtpe_config.redis_resync_on_master_change) {
+		if (redis_resync_delete_window == -1)
+			redis_resync_delete_window = 30000;
+		if (redis_resync_delete_max == -1)
+			redis_resync_delete_max = 4096;
+		if (redis_resync_delete_window <= 0)
+			die("Invalid --redis-resync-delete-window (must be a positive number of milliseconds)");
+		if (redis_resync_delete_max <= 0)
+			die("Invalid --redis-resync-delete-max (must be positive)");
+		rtpe_config.redis_resync_delete_window = redis_resync_delete_window;
+		rtpe_config.redis_resync_delete_max = redis_resync_delete_max;
+	}
+	else if (redis_resync_delete_window != -1 || redis_resync_delete_max != -1)
+		die("--redis-resync-delete-window or --redis-resync-delete-max is set, "
+				"but not --redis-resync-on-master-change");
 
 	if (rtpe_config.fmt < 0 || rtpe_config.fmt > 2)
 		die("Invalid XMLRPC format");
@@ -1539,6 +1640,19 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 			die("Invalid --control-pmtu option ('%s')", control_pmtu);
 	}
 
+	if (ssrc_reporting) {
+		if (!strcasecmp(ssrc_reporting, "full"))
+			rtpe_config.ssrc_reporting = SRP_FULL;
+		else if (!strcasecmp(ssrc_reporting, "inline"))
+			rtpe_config.ssrc_reporting = SRP_INLINE;
+		else if (!strcasecmp(ssrc_reporting, "global"))
+			rtpe_config.ssrc_reporting = SRP_GLOBAL;
+		else if (!strcasecmp(ssrc_reporting, "none"))
+			rtpe_config.ssrc_reporting = SRP_NONE;
+		else
+			die("Invalid --ssrc-reporting option ('%s')", ssrc_reporting);
+	}
+
 #define STR_LEN_INIT(x) if (rtpe_config.x.s) rtpe_config.x.len = strlen(rtpe_config.x.s)
 	STR_LEN_INIT(vsc_start_rec);
 	STR_LEN_INIT(vsc_stop_rec);
@@ -1684,7 +1798,7 @@ RTPE_CONFIG_CHARPP_PARAMS
 static void early_init(void) {
 	socket_init(); // needed for socktype_udp
 	rtpe_bufferpool = bufferpool_new(bufferpool_aligned_alloc, bufferpool_aligned_free);
-	memory_arena_init(&rtpe_arena);
+	arena_init(&rtpe_arena, g_malloc, g_free);
 	memory_arena = &rtpe_arena;
 }
 
@@ -1692,6 +1806,7 @@ static void early_init(void) {
 static void clib_init(void) {
 	media_bufferpool = bufferpool_new(bufferpool_aligned_alloc, bufferpool_aligned_free);
 	uring_thread_init();
+	kernel_thread_init();
 }
 static void clib_cleanup(void) {
 	bufferpool_destroy(media_bufferpool);
@@ -1705,8 +1820,27 @@ static void clib_loop(void) {
 
 static void kernel_setup(void) {
 	g_autoptr(char) err = NULL;
+
 	if (rtpe_config.kernel_table < 0)
 		goto fallback;
+
+#ifndef WITHOUT_NFTABLES
+	// ignore errors
+	g_free(nftables_shutdown(rtpe_config.nftables_chain, rtpe_config.nftables_base_chain,
+			(nftables_args) {
+				.table = rtpe_config.kernel_table,
+				.family = rtpe_config.nftables_family,
+			}));
+#endif
+
+	if (!kernel_delete_table(rtpe_config.kernel_table) && errno != ENOENT) {
+		ilog(LOG_ERR, "FAILED TO DELETE KERNEL TABLE %i (%s), KERNEL FORWARDING DISABLED",
+				rtpe_config.kernel_table, strerror(errno));
+		if (rtpe_config.no_fallback)
+			die("Userspace fallback disallowed - exiting");
+		goto fallback;
+	}
+
 #ifndef WITHOUT_NFTABLES
 	err = nftables_setup(rtpe_config.nftables_chain, rtpe_config.nftables_base_chain,
 			(nftables_args) {.table = rtpe_config.kernel_table,
@@ -1720,6 +1854,17 @@ static void kernel_setup(void) {
 				"%s", err);
 	}
 #endif
+
+	if (rtpe_config.xtables) {
+		if (!kernel_create_table(rtpe_config.kernel_table)) {
+			ilog(LOG_ERR, "FAILED TO CREATE KERNEL TABLE %i (%s), KERNEL FORWARDING DISABLED",
+					rtpe_config.kernel_table, strerror(errno));
+			if (rtpe_config.no_fallback)
+				die("Userspace fallback disallowed - exiting");
+			goto fallback;
+		}
+	}
+
 	if (!kernel_setup_table(rtpe_config.kernel_table)) {
 		if (rtpe_config.no_fallback)
 			die("Userspace fallback disallowed - exiting");
@@ -1730,6 +1875,16 @@ static void kernel_setup(void) {
 	       if (!kernel_init_player(rtpe_config.kernel_player_media, rtpe_config.kernel_player))
 		       die("Failed to initialise kernel media player");
 	}
+
+	unsigned int num_senders = rtpe_config.kernel_num_threads < 0
+		? rtpe_config.num_threads : rtpe_config.kernel_num_threads;
+
+	if (rtpe_config.kernel_slots <= 0)
+		num_senders = 0;
+
+	rtpe_config.kernel_num_threads = num_senders;
+
+	kernel_init_pollers(num_senders);
 
 	return;
 
@@ -1804,6 +1959,9 @@ static void init_everything(charp_ht templates) {
 static void create_everything(void) {
 	rtpe_now = now_us();
 
+	if (rtpe_config.lightweight || getenv("RTPENGINE_LIGHTWEIGHT"))
+		memory_arena_set_leightweight();
+
 	// either one global poller, or one per thread for media sockets plus one for control sockets
 #ifdef HAVE_LIBURING
 	if (rtpe_config.common.io_uring) {
@@ -1851,28 +2009,54 @@ static void create_everything(void) {
 	create_listeners(&rtpe_config.ng_tcp_listen_ep,  &rtpe_control_ng_tcp, (void *(*)(const endpoint_t *)) control_ng_tcp_new, false, "TCP NG control");
 	create_listeners(&rtpe_config.cli_listen_ep,     &rtpe_cli,            (void *(*)(const endpoint_t *)) cli_new,            false, "CLI");
 
-	if (!is_addr_unspecified(&rtpe_config.redis_write_ep.address)) {
+	// the roles that use Sentinel require a master, and never re-resolve
+	bool sent_r = rtpe_config.redis_via_sentinel, sent_w = rtpe_config.redis_write_via_sentinel,
+		sent_s = rtpe_config.redis_subscribe_via_sentinel;
+
+	if (redis_tls_init())
+		die("Cannot set up TLS for Redis");
+
+	if (rtpe_redis_sentinel) {
+		// the master's password, for the role check on the Sentinels' answer
+		redis_sentinel_set_probe_auth(rtpe_redis_sentinel,
+				sent_w ? rtpe_config.redis_write_auth
+				: sent_r ? rtpe_config.redis_auth
+				: rtpe_config.redis_subscribe_auth);
+		ilog(LOG_INFO, "Using Redis Sentinel for the master of '%s'",
+				redis_sentinel_master_name(rtpe_redis_sentinel));
+		if (!rtpe_config.redis_cmd_timeout)
+			ilog(LOG_WARN, "Redis Sentinel is used without --redis-cmd-timeout: a master that "
+					"stops answering holds Redis operations until it answers again");
+		if (!redis_sentinel_discover(rtpe_redis_sentinel) && !rtpe_config.no_redis_required)
+			die("Cannot start up without a master of '%s' from Redis Sentinel! "
+					"See also NO_REDIS_REQUIRED parameter.",
+					redis_sentinel_master_name(rtpe_redis_sentinel));
+	}
+
+	if (!is_addr_unspecified(&rtpe_config.redis_write_ep.address) || sent_w) {
 		rtpe_redis_write = redis_new(&rtpe_config.redis_write_ep,
 				rtpe_config.redis_write_db,
 				rtpe_config.redis_write_hostname,
 				rtpe_config.redis_write_auth,
-				ANY_REDIS_ROLE,
+				MASTER_REDIS_ROLE,
 				rtpe_config.no_redis_required,
-				rtpe_config.redis_resolve_on_reconnect);
+				rtpe_config.redis_resolve_on_reconnect && !sent_w,
+				sent_w ? rtpe_redis_sentinel : NULL);
 
 		if (!rtpe_redis_write)
 			die("Cannot start up without running Redis %s write database! See also NO_REDIS_REQUIRED parameter.",
 				endpoint_print_buf(&rtpe_config.redis_write_ep));
 	}
 
-	if (!is_addr_unspecified(&rtpe_config.redis_subscribe_ep.address)) {
+	if (!is_addr_unspecified(&rtpe_config.redis_subscribe_ep.address) || sent_s) {
 		rtpe_redis_notify = redis_new(&rtpe_config.redis_subscribe_ep,
 				rtpe_config.redis_subscribe_db,
 				rtpe_config.redis_subscribe_hostname,
 				rtpe_config.redis_subscribe_auth,
-				ANY_REDIS_ROLE,
+				(sent_s ? MASTER_REDIS_ROLE : ANY_REDIS_ROLE),
 				rtpe_config.no_redis_required,
-				rtpe_config.redis_resolve_on_reconnect);
+				rtpe_config.redis_resolve_on_reconnect && !sent_s,
+				sent_s ? rtpe_redis_sentinel : NULL);
 
 		if (!rtpe_redis_notify)
 			die("Cannot start up without running Redis %s subscribe database! See also NO_REDIS_REQUIRED parameter.",
@@ -1883,14 +2067,15 @@ static void create_everything(void) {
 		}
 	}
 
-	if (!is_addr_unspecified(&rtpe_config.redis_ep.address)) {
+	if (!is_addr_unspecified(&rtpe_config.redis_ep.address) || sent_r) {
 		rtpe_redis = redis_new(&rtpe_config.redis_ep,
 				rtpe_config.redis_db,
 				rtpe_config.redis_hostname,
 				rtpe_config.redis_auth,
-				(rtpe_redis_write ? ANY_REDIS_ROLE : MASTER_REDIS_ROLE),
+				((rtpe_redis_write && !sent_r) ? ANY_REDIS_ROLE : MASTER_REDIS_ROLE),
 				rtpe_config.no_redis_required,
-				rtpe_config.redis_resolve_on_reconnect);
+				rtpe_config.redis_resolve_on_reconnect && !sent_r,
+				sent_r ? rtpe_redis_sentinel : NULL);
 
 		if (!rtpe_redis)
 			die("Cannot start up without running Redis %s database! "
@@ -1902,9 +2087,10 @@ static void create_everything(void) {
 					rtpe_config.redis_db,
 					rtpe_config.redis_hostname,
 					rtpe_config.redis_auth,
-					(rtpe_redis_write ? ANY_REDIS_ROLE : MASTER_REDIS_ROLE),
+					((rtpe_redis_write && !sent_r) ? ANY_REDIS_ROLE : MASTER_REDIS_ROLE),
 					rtpe_config.no_redis_required,
-					rtpe_config.redis_resolve_on_reconnect);
+					rtpe_config.redis_resolve_on_reconnect && !sent_r,
+					sent_r ? rtpe_redis_sentinel : NULL);
 
 			if (!rtpe_redis_notify)
 				die("Cannot start up without running notification Redis %s database! "
@@ -2071,11 +2257,16 @@ int main(int argc, char **argv) {
 		thread_create_looper(media_player_expire, rtpe_config.idle_scheduling,
 				rtpe_config.idle_priority, "cache expiry", rtpe_config.expiry_timer * 1000000LL);
 
-	if (!is_addr_unspecified(&rtpe_config.redis_ep.address) && initial_rtpe_config.redis_delete_async)
+	redis_repair_start();
+
+	if (rtpe_redis && initial_rtpe_config.redis_delete_async)
 		thread_create_detach(redis_delete_async_loop, NULL, "redis async");
 
 	if (rtpe_redis_notify)
 		thread_create_detach(redis_notify_loop, NULL, "redis notify");
+
+	if (rtpe_redis_sentinel)
+		thread_create_detach(redis_sentinel_loop, rtpe_redis_sentinel, "redis sentinel");
 
 	do_redis_restore();
 
@@ -2105,13 +2296,8 @@ int main(int argc, char **argv) {
 	}
 
 
-	if (kernel.is_open && rtpe_config.kernel_num_threads != 0 && rtpe_config.kernel_slots > 0) {
-		unsigned int num = rtpe_config.kernel_num_threads < 0
-			? rtpe_config.num_threads : rtpe_config.kernel_num_threads;
-
-		kernel_init_pollers(num);
-
-		for (unsigned int idx = 0; idx < num; ++idx)
+	if (kernel.is_open && rtpe_config.kernel_num_threads > 0 && rtpe_config.kernel_slots > 0) {
+		for (unsigned int idx = 0; idx < rtpe_config.kernel_num_threads; ++idx)
 			thread_create_detach_prio(
 					kernel_poller_loop,
 					GUINT_TO_POINTER(idx),
@@ -2139,7 +2325,7 @@ int main(int argc, char **argv) {
 
 	websocket_stop();
 
-	if (!is_addr_unspecified(&rtpe_config.redis_ep.address) && initial_rtpe_config.redis_delete_async)
+	if (rtpe_redis && initial_rtpe_config.redis_delete_async)
 		redis_async_event_base_action(rtpe_redis_write, EVENT_BASE_LOOPBREAK);
 
 	if (rtpe_redis_notify)
@@ -2147,16 +2333,17 @@ int main(int argc, char **argv) {
 
 	threads_join_all(true);
 
-	if (!is_addr_unspecified(&rtpe_config.redis_ep.address) && initial_rtpe_config.redis_delete_async)
+	if (rtpe_redis && initial_rtpe_config.redis_delete_async)
 		redis_async_event_base_action(rtpe_redis_write, EVENT_BASE_FREE);
 
-	if (!is_addr_unspecified(&rtpe_config.redis_ep.address) && rtpe_redis_notify)
+	if (rtpe_redis && rtpe_redis_notify)
 		redis_async_event_base_action(rtpe_redis_notify, EVENT_BASE_FREE);
 
 	ilog(LOG_INFO, "Version %s shutting down", RTPENGINE_VERSION);
 
 	unfill_initial_rtpe_cfg(&initial_rtpe_config);
 
+	redis_repair_free();	// it holds calls
 	call_free();
 
 	recording_fs_free();
@@ -2176,6 +2363,9 @@ int main(int argc, char **argv) {
 	if (rtpe_redis_write != rtpe_redis)
 		redis_close(rtpe_redis_write);
 	redis_close(rtpe_redis_notify);
+	redis_sentinel_free(rtpe_redis_sentinel);
+	rtpe_redis_sentinel = NULL;
+	redis_tls_free();
 
 	free_prefix();
 	log_free();
@@ -2207,7 +2397,7 @@ int main(int argc, char **argv) {
 	kernel_shutdown_table();
 	options_free();
 	bufferpool_cleanup();
-	memory_arena_free(&rtpe_arena);
+	arena_free(&rtpe_arena);
 	bufferpool_destroy(rtpe_bufferpool);
 
 	return 0;

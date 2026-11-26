@@ -169,35 +169,6 @@ static void mqtt_monologue_stats(struct call_monologue *ml, JsonBuilder *json) {
 		json_builder_set_member_name(json, "label");
 		glib_json_builder_add_str(json, &ml->label);
 	}
-
-#ifdef WITH_TRANSCODING
-	struct media_player *mp = ml->player;
-	if (mp) {
-		mutex_lock(&mp->lock);
-
-		json_builder_set_member_name(json, "media_player");
-
-		json_builder_begin_object(json);
-
-		json_builder_set_member_name(json, "duration");
-		json_builder_add_int_value(json, mp->coder.duration);
-		json_builder_set_member_name(json, "repeat");
-		json_builder_add_int_value(json, mp->opts.repeat);
-		json_builder_set_member_name(json, "frame_time");
-		json_builder_add_int_value(json, mp->last_frame_ts);
-
-		if (mp->ssrc_out && mp->media) {
-			json_builder_set_member_name(json, "SSRC");
-			json_builder_begin_object(json);
-			mqtt_ssrc_stats(mp->ssrc_out, json, mp->media);
-			json_builder_end_object(json);
-		}
-
-		json_builder_end_object(json);
-
-		mutex_unlock(&mp->lock);
-	}
-#endif
 }
 
 
@@ -242,7 +213,7 @@ static void mqtt_ssrc_stats(struct ssrc_entry_call *ssrc, JsonBuilder *json, str
 	int64_t packets, octets, packets_lost, packets_lost_rtcp, duplicates;
 	packets = atomic64_get_na(&ssrc->stats->packets);
 	octets = atomic64_get_na(&ssrc->stats->bytes);
-	packets_lost = ssrc->packets_lost;
+	packets_lost = ssrc_packets_lost(ssrc);
 	packets_lost_rtcp = ssrc->packets_lost_rtcp;
 	duplicates = ssrc->duplicates;
 
@@ -372,7 +343,7 @@ static void mqtt_stream_stats(struct packet_stream *ps, JsonBuilder *json) {
 	}
 
 	json_builder_set_member_name(json, "transcoding");
-	json_builder_add_boolean_value(json, MEDIA_ISSET(ps->media, TRANSCODING) ? TRUE : FALSE);
+	json_builder_add_boolean_value(json, call_media_is_transcoding(ps->media) ? TRUE : FALSE);
 }
 
 
@@ -419,7 +390,7 @@ static void mqtt_media_stats(struct call_media *media, JsonBuilder *json) {
 			json_builder_add_string_value(json, "inactive");
 	}
 
-	struct packet_stream *ps = media->streams.head ? media->streams.head->data : NULL;
+	struct packet_stream *ps = media->streams.head ?: NULL;
 
 
 	mutex_lock(&media->ssrc_hash_in.lock);
@@ -465,6 +436,35 @@ static void mqtt_media_stats(struct call_media *media, JsonBuilder *json) {
 
 	mutex_unlock(&media->ssrc_hash_out.lock);
 
+#ifdef WITH_TRANSCODING
+	struct media_player *mp = media->players[MP_DEFAULT];
+	if (mp) {
+		mutex_lock(&mp->lock);
+
+		json_builder_set_member_name(json, "media_player");
+
+		json_builder_begin_object(json);
+
+		json_builder_set_member_name(json, "duration");
+		json_builder_add_int_value(json, mp->coder.duration);
+		json_builder_set_member_name(json, "repeat");
+		json_builder_add_int_value(json, mp->opts.repeat);
+		json_builder_set_member_name(json, "frame_time");
+		json_builder_add_int_value(json, mp->last_frame_ts);
+
+		if (mp->ssrc_out && mp->media) {
+			json_builder_set_member_name(json, "SSRC");
+			json_builder_begin_object(json);
+			mqtt_ssrc_stats(mp->ssrc_out, json, mp->media);
+			json_builder_end_object(json);
+		}
+
+		json_builder_end_object(json);
+
+		mutex_unlock(&mp->lock);
+	}
+#endif
+
 	mqtt_stream_stats(ps, json);
 }
 
@@ -479,9 +479,7 @@ static void mqtt_full_call(call_t *call, JsonBuilder *json) {
 	json_builder_set_member_name(json, "legs");
 	json_builder_begin_array(json);
 
-	for (__auto_type l = call->monologues.head; l; l = l->next) {
-		struct call_monologue *ml = l->data;
-
+	IQUEUE_FOREACH(&call->monologues, ml) {
 		json_builder_begin_object(json);
 
 		mqtt_monologue_stats(ml, json);

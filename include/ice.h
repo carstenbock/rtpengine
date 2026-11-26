@@ -159,6 +159,7 @@ void ice_update(struct ice_agent *, struct stream_params *, bool allow_restart);
 void ice_start(struct ice_agent *);
 void ice_shutdown(struct ice_agent **);
 void ice_restart(struct ice_agent *);
+void ice_rollback(struct ice_agent *, const str [2], const str [2], const candidate_q *);
 
 void ice_candidates_free(candidate_q *);
 void ice_remote_candidates(candidate_q *, struct ice_agent *);
@@ -201,7 +202,7 @@ INLINE bool ice_is_usable(struct call_media *media) {
 		return true;
 	return false;
 }
-INLINE bool ice_is_restart(struct ice_agent *ag, struct stream_params *sp) {
+INLINE bool ice_is_restart(struct ice_agent *ag, const struct stream_params *sp) {
 	if (!ag || !sp)
 		return false;
 	struct call_media *media = ag->media;
