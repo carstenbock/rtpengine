@@ -1005,11 +1005,9 @@ static void ng_stats_monologue(ng_command_ctx_t *ctx, parser_arg dict, const str
 		parser->dict_add_int(vsc, "active", !state->inactive);
 	}
 
-	if (ml->call->recording) {
-		parser_arg rec = parser->dict_add_dict(sub, "recording");
-		parser->dict_add_int(rec, "excluded", !!ML_ISSET(ml, NO_RECORDING));
-		parser->dict_add_int(rec, "forwarding", !!ML_ISSET(ml, REC_FORWARDING));
-	}
+	// volte.io: no "recording" entry. The answers to query and delete reach
+	// the SIP proxies and the NG trace, and must not tell which call is
+	// intercepted (helm ADR-0060).
 
 stats:
 	for (unsigned int i = 0; i < ml->medias->len; i++) {
@@ -1181,11 +1179,9 @@ stats:
 	ng_stats(ctx, dict, "RTP", &totals->totals[0], NULL);
 	ng_stats(ctx, dict, "RTCP", &totals->totals[1], NULL);
 
-	if (call->recording) {
-		parser_arg rec = parser->dict_add_dict(ctx->resp, "recording");
-		parser->dict_add_int(rec, "call recording", !!CALL_ISSET(call, RECORDING_ON));
-		parser->dict_add_int(rec, "forwarding", !!CALL_ISSET(call, REC_FORWARDING));
-	}
+	// volte.io: no "recording" entry. The answers to query and delete reach
+	// the SIP proxies and the NG trace, and must not tell which call is
+	// intercepted (helm ADR-0060).
 }
 
 static void ng_list_calls(ng_command_ctx_t *ctx, parser_arg output, long long int limit) {

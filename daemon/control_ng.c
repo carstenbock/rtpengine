@@ -603,6 +603,12 @@ static bool should_trace_msg(enum ng_opmode command) {
 	switch (command) {
 		case OP_PING:
 			return false;
+		// volte.io: which call is recorded is not for the trace. The kernel
+		// intercept is the content path of lawful interception (helm ADR-0060).
+		case OP_START_RECORDING:
+		case OP_STOP_RECORDING:
+		case OP_PAUSE_RECORDING:
+			return false;
 		default:
 			return true;
 	}
