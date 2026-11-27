@@ -66,6 +66,8 @@ union codec_format_options {
 		int cmr:2; // -1, 0, 1
 		// AMR bit options
 		unsigned int mode_change_neighbor:1;
+		// set by a local answer that differs from the received fmtp string
+		unsigned int rewritten:1;
 	} evs;
 
 	struct {

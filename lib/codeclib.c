@@ -471,7 +471,9 @@ void codeclib_init(int print) {
 			codec_def_pcm16 = def;
 
 		if (print) {
-			if (def->support_encoding && def->support_decoding) {
+			if (def->evs_io)
+				printf("%20s: supported in AMR-WB IO mode only (audio)\n", def->rtpname);
+			else if (def->support_encoding && def->support_decoding) {
 				if (def->media_type == MT_AUDIO && def->default_channels > 0 && def->default_clockrate >= 0)
 					printf("%20s: fully supported (audio)\n", def->rtpname);
 				else if (def->media_type == MT_VIDEO && def->default_width > 0 && def->default_height >= 0)

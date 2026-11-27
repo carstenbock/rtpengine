@@ -98,6 +98,7 @@ include ../lib/common.Makefile
 	daemon-tests-delay-buffer \
 	daemon-tests-delay-timing \
 	daemon-tests-evs \
+	daemon-tests-evs-io \
 	daemon-tests-player-cache \
 	daemon-tests-redis \
 	daemon-tests-redis-json \
@@ -157,6 +158,7 @@ TESTS += test-evs-reframe
 TESTS += test-sequencer
 ifeq ($(RTPENGINE_EXTENDED_TESTS),1)
 TESTS += test-amr-decode test-amr-encode
+TESTS += test-evs-io
 endif
 endif
 TESTS += s3-auth
@@ -192,6 +194,7 @@ daemon-tests: \
 	daemon-tests-pubsub \
 	daemon-tests-websocket \
 	daemon-tests-evs \
+	daemon-tests-evs-io \
 	daemon-tests-async-tc \
 	daemon-tests-audio-player \
 	daemon-tests-audio-player-play-media \
@@ -353,6 +356,9 @@ daemon-tests-delay-timing:	daemon-test-deps
 
 daemon-tests-evs:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-evs.pl
+
+daemon-tests-evs-io:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-evs-io.pl
 
 daemon-tests-player-cache:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-player-cache.pl
@@ -531,6 +537,22 @@ spandsp_recv_fax_t38:	spandsp_recv_fax_t38.o
 spandsp_raw_fax_tests: spandsp_send_fax_pcm spandsp_recv_fax_pcm spandsp_send_fax_t38 spandsp_recv_fax_t38
 
 test-evs-reframe: test-evs-reframe.o \
+	$(COMMONOBJS) \
+	../lib/amr.strhash.o \
+	../lib/evs.strhash.o \
+	../lib/arena.o \
+	../lib/avc.o \
+	../lib/bencode.o \
+	../lib/cchain.o \
+	../lib/codeclib.o \
+	../lib/dtmflib.o \
+	../lib/mvr2s_x64_avx2.o \
+	../lib/mvr2s_x64_avx512.o \
+	../lib/resample.o \
+	../lib/rescale.o \
+	log.o
+
+test-evs-io: test-evs-io.o \
 	$(COMMONOBJS) \
 	../lib/amr.strhash.o \
 	../lib/evs.strhash.o \

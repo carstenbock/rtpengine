@@ -91,6 +91,8 @@ static void evs_load_so(const char *path) {
 }
 
 
+static void evs_io_def_init(struct codec_def_s *def);
+
 static void evs_def_init(struct codec_def_s *def) {
 	evs_load_so(rtpe_common_config_ptr->evs_lib_path);
 
@@ -98,6 +100,8 @@ static void evs_def_init(struct codec_def_s *def) {
 		def->support_decoding = 1;
 		def->support_encoding = 1;
 	}
+	else
+		evs_io_def_init(def);
 }
 
 
@@ -949,8 +953,16 @@ static GString *evs_format_print(const struct rtp_payload_type *p) {
 	if (!p->format.fmtp_parsed)
 		return false;
 
-	GString *s = g_string_new("");
 	__auto_type f = &p->format.parsed.evs;
+	bool io_only = p->codec_def && p->codec_def->evs_io;
+
+	// Without the codec library only the fmtp of a local answer is generated.
+	// Everything else keeps the string as it was received, including the
+	// parameters that are not parsed here.
+	if (io_only && !f->rewritten)
+		return NULL;
+
+	GString *s = g_string_new("");
 
 	if (f->hf_only)
 		g_string_append(s, "hf-only=1; ");
@@ -980,8 +992,10 @@ static GString *evs_format_print(const struct rtp_payload_type *p) {
 		if (f->mode_change_period)
 			g_string_append_printf(s, "mode-change-period=%i; ", f->mode_change_period);
 	}
-	else {
-		// EVS
+	if (!f->amr_io || io_only) {
+		// EVS. A local answer that adds evs-mode-switch=1 to a primary mode
+		// offer repeats the offered ranges: they stay within what was offered
+		// (3GPP TS 26.445 A.3.3.1).
 		evs_format_print_br(s, "br", f->min_br, f->max_br);
 		evs_format_print_br(s, "br-send", f->min_br_send, f->max_br_send);
 		evs_format_print_br(s, "br-recv", f->min_br_recv, f->max_br_recv);
@@ -1094,6 +1108,14 @@ static void evs_format_answer(struct rtp_payload_type *p, const struct rtp_paylo
 	t2 = f->min_bw_recv;
 	f->min_bw_recv = f->min_bw_send;
 	f->min_bw_send = t2;
+
+	// Without the codec library only the AMR-WB IO mode can be encoded and
+	// decoded. 3GPP TS 26.445 A.3.3.1 lets the answerer add evs-mode-switch
+	// when it was not offered; the offerer then starts in AMR-WB IO mode.
+	if (p->codec_def && p->codec_def->evs_io) {
+		f->amr_io = 1;
+		f->rewritten = 1;
+	}
 }
 
 // duplicated from AMR code
@@ -1357,6 +1379,51 @@ static int evs_match_bitrate(int orig_br, unsigned int amr) {
 
 
 
+// Picks the AMR-WB IO bitrate closest to the requested one, within the mode-set
+static void evs_io_select_bitrate(encoder_t *enc) {
+	__auto_type o = &enc->format_options.evs;
+
+	int32_t mode = evs_mode_from_bitrate(enc->bitrate);
+	if (mode != -1) {
+		if (mode >> 24 != 1)
+			mode = -1; // EVS bitrate
+		else if (o->mode_set) {
+			if ((o->mode_set & (1 << (mode & 0xff))) == 0)
+				mode = -1; // not part of the mode-set
+		}
+	}
+	if (mode == -1) {
+		// find closest match bitrate
+		int bitrate = evs_match_bitrate(enc->bitrate, 1);
+		mode = evs_mode_from_bitrate(bitrate);
+		if (mode == -1 || (mode >> 24 != 1))
+			ilog(LOG_WARN, "EVS: ended up with unknown bitrate %i", bitrate);
+		else {
+			mode &= 0xff;
+			// restrict by mode-set if there is one
+			if (o->mode_set) {
+				if ((o->mode_set & (1 << (mode & 0xff))) == 0) {
+					// pick next higher mode if possible, otherwise go lower:
+					// clear lower unwanted modes from mode-set
+					unsigned int mode_set = o->mode_set & (0xfe << mode);
+					if (mode_set) {
+						// got a higher mode: which one?
+						mode = __builtin_ffs(mode_set) - 1;
+					}
+					else {
+						// no higher mode, get next lower one
+						mode = sizeof(int) * 8 - __builtin_clz(o->mode_set) - 1;
+					}
+				}
+			}
+			bitrate = evs_mode_bitrates[1][mode];
+			ilog(LOG_INFO, "EVS: using bitrate %i instead of %i as restricted by mode-set",
+					bitrate, enc->bitrate);
+			enc->bitrate = bitrate;
+		}
+	}
+}
+
 static const char *evs_encoder_init(encoder_t *enc, const str *extra_opts) {
 	enc->evs.ctx = g_malloc0(evs_encoder_size);
 	enc->evs.ind_list = g_malloc(evs_encoder_ind_list_size);
@@ -1425,48 +1492,8 @@ static const char *evs_encoder_init(encoder_t *enc, const str *extra_opts) {
 			enc->bitrate = bitrate;
 		}
 	}
-	else {
-		// AMR
-		int32_t mode = evs_mode_from_bitrate(enc->bitrate);
-		if (mode != -1) {
-			if (mode >> 24 != 1)
-				mode = -1; // EVS bitrate
-			else if (o->mode_set) {
-				if ((o->mode_set & (1 << (mode & 0xff))) == 0)
-					mode = -1; // not part of the mode-set
-			}
-		}
-		if (mode == -1) {
-			// find closest match bitrate
-			int bitrate = evs_match_bitrate(enc->bitrate, 1);
-			mode = evs_mode_from_bitrate(bitrate);
-			if (mode == -1 || (mode >> 24 != 1))
-				ilog(LOG_WARN, "EVS: ended up with unknown bitrate %i", bitrate);
-			else {
-				mode &= 0xff;
-				// restrict by mode-set if there is one
-				if (o->mode_set) {
-					if ((o->mode_set & (1 << (mode & 0xff))) == 0) {
-						// pick next higher mode if possible, otherwise go lower:
-						// clear lower unwanted modes from mode-set
-						unsigned int mode_set = o->mode_set & (0xfe << mode);
-						if (mode_set) {
-							// got a higher mode: which one?
-							mode = __builtin_ffs(mode_set) - 1;
-						}
-						else {
-							// no higher mode, get next lower one
-							mode = sizeof(int) * 8 - __builtin_clz(o->mode_set) - 1;
-						}
-					}
-				}
-				bitrate = evs_mode_bitrates[1][mode];
-				ilog(LOG_INFO, "EVS: using bitrate %i instead of %i as restricted by mode-set",
-						bitrate, enc->bitrate);
-				enc->bitrate = bitrate;
-			}
-		}
-	}
+	else
+		evs_io_select_bitrate(enc);
 
 	evs_set_encoder_brate(enc->evs.ctx, enc->bitrate, enc->codec_options.evs.max_bw,
 			evs_bitrate_mode(enc->bitrate), o->amr_io);
@@ -1658,7 +1685,224 @@ static int evs_encoder_input(encoder_t *enc, AVFrame **frame) {
 }
 
 
+/*
+ * EVS without the codec library: AMR-WB IO mode only.
+ *
+ * EVS AMR-WB IO frames are AMR-WB frames in the EVS RTP payload format (3GPP
+ * TS 26.445 Annex A), so they can be decoded and encoded with the AMR-WB codecs
+ * of libavcodec. The EVS codec itself is never involved. EVS primary mode
+ * frames cannot be handled this way: they are dropped, and the sender is asked
+ * for the AMR-WB IO mode with a CMR.
+ */
 
+struct evs_io_decode_ctx {
+	decoder_t *dec;
+	frame_q *out;
+	bool mark;
+	bool primary;
+	bool err;
+};
+static void evs_io_decode_frame(void *p, const struct evs_io_frame *f) {
+	struct evs_io_decode_ctx *ctx = p;
+	decoder_t *dec = ctx->dec;
+
+	if (!f->is_amr) {
+		ctx->primary = true;
+		return;
+	}
+
+	// the AMR-WB decoder expects an octet aligned TOC byte plus the frame
+	unsigned char frame_buf[1 + 64];
+	int mode = f->mode;
+	size_t bytes = 0;
+	if (mode > 9 || f->bits == 0)
+		mode = 15; // NO_DATA
+	else
+		bytes = (evs_reframe_bits(true, mode, f->bits) + 7) / 8;
+	if (bytes > f->frame_data.len || bytes > sizeof(frame_buf) - 1) {
+		ctx->err = true;
+		return;
+	}
+	frame_buf[0] = (mode << 3) | ((f->q_bit & 1) << 2);
+	memcpy(frame_buf + 1, f->frame_data.s, bytes);
+	str frame = STR_LEN((char *) frame_buf, bytes + 1);
+
+	int ret;
+	if (mode == 9 && dec->dtx.method_id != DTX_NATIVE)
+		ret = dec->dtx.do_dtx(dec, ctx->out, 20); // use the DTX generator to replace SID
+	else
+		ret = avc_decoder_input(dec, &frame, ctx->out, ctx->mark);
+	if (ret)
+		ctx->err = true;
+}
+
+static int evs_io_decoder_input(decoder_t *dec, const str *data, frame_q *out, bool mark) {
+	// parse on a private copy: the compact AMR-WB IO de-shuffle mutates in place
+	// and reads one byte past the frame, so keep a zeroed look-ahead byte
+	char workbuf[1504];
+	if (data->len > 1500)
+		return -1;
+	memcpy(workbuf, data->s, data->len);
+	memset(workbuf + data->len, 0, sizeof(workbuf) - data->len);
+
+	struct evs_io_decode_ctx ctx = { .dec = dec, .out = out, .mark = mark };
+	unsigned char cmr;
+	if (evs_parse_payload(STR_LEN(workbuf, data->len), evs_io_decode_frame, &ctx, &cmr))
+		return -1;
+
+	if (ctx.primary) {
+		ilog(LOG_WARN | LOG_FLAG_LIMIT, "Dropping EVS primary mode frame: without the EVS "
+				"codec library only the AMR-WB IO mode is supported");
+		// ask for 12.65 kbit/s, or for the lowest mode of a mode-set without it
+		unsigned int mode = 2;
+		unsigned int mode_set = dec->format_options.evs.mode_set;
+		if (mode_set && !(mode_set & (1 << mode)))
+			mode = __builtin_ffs(mode_set) - 1;
+		decoder_event(dec, CE_EVS_SEND_CMR, GUINT_TO_POINTER(mode));
+	}
+
+	if (cmr != 0xff)
+		decoder_event(dec, CE_EVS_CMR_RECV, GUINT_TO_POINTER(cmr));
+
+	return ctx.err ? -1 : 0;
+}
+
+static int evs_io_dtx(decoder_t *dec, frame_q *out, int ptime) {
+	// ignore ptime, must be 20
+	ilog(LOG_DEBUG, "pushing empty/lost frame to AMR-WB decoder (EVS AMR-WB IO)");
+	unsigned char frame_buf[1];
+	frame_buf[0] = 0xf << 3; // no data
+	str frame = STR_CONST_BUF(frame_buf);
+	if (avc_decoder_input(dec, &frame, out, false))
+		ilog(LOG_WARN | LOG_FLAG_LIMIT, "Error while writing 'no data' frame to AMR-WB decoder");
+	return 0;
+}
+
+static const char *evs_io_encoder_init(encoder_t *enc, const str *extra_opts) {
+	if (enc->requested_format.channels != 1)
+		ilog(LOG_WARN, "EVS: %i-channel EVS is not supported",
+				enc->requested_format.channels);
+	evs_io_select_bitrate(enc);
+	return avc_encoder_init(enc, extra_opts);
+}
+
+static void evs_io_encoder_got_packet(encoder_t *enc) {
+	if (enc->callback.evs.cmr_in_ts == enc->avc.amr.cmr_in_ts)
+		return;
+	enc->avc.amr.cmr_in_ts = enc->callback.evs.cmr_in_ts;
+
+	// SPEC-DEVIATION: 3GPP TS 26.445 A.2.2.1.1 -- a CMR for an EVS primary
+	// mode cannot be followed without the EVS codec library and is ignored
+	unsigned int cmr = enc->callback.evs.cmr_in;
+	if ((cmr & 0xf0) != 0x90)
+		return;
+	unsigned int req = cmr & 0xf;
+	if (req > 8)
+		return;
+	unsigned int mode_set = enc->format_options.evs.mode_set;
+	if (mode_set && !(mode_set & (1 << req)))
+		return;
+	enc->avc.avcctx->bit_rate = evs_mode_bitrates[1][req];
+}
+
+static int packetizer_evs_io_fn(AVPacket *pkt, str *output, size_t num_bytes, encoder_t *enc,
+		int64_t *__restrict pts, int64_t *__restrict duration, bool *mark)
+{
+	if (!pkt || pkt->size < 1)
+		return -1;
+
+	// the encoder returns an octet aligned TOC byte plus the frame
+	unsigned char ft = (pkt->data[0] >> 3) & 0xf;
+	if (ft > 9)
+		return -1; // NO_DATA or SPEECH_LOST
+
+	// build an octet-aligned RFC 4867 payload and re-frame it
+	unsigned char amr[1 + 1 + 64];
+	if ((size_t) pkt->size > sizeof(amr) - 1) {
+		ilog(LOG_WARN | LOG_FLAG_LIMIT, "Received bogus AMR-WB frame of %i bytes from encoder",
+				pkt->size);
+		return -1;
+	}
+
+	// do we have a CMR to send?
+	unsigned int cmr = 0xf;
+	if (!enc->avc.amr.cmr_out_seq) {
+		if (enc->avc.amr.cmr_out_ts != enc->callback.evs.cmr_out_ts) {
+			enc->avc.amr.cmr_out_seq += 3;
+			enc->avc.amr.cmr_out_ts = enc->callback.evs.cmr_out_ts;
+		}
+	}
+	if (enc->avc.amr.cmr_out_seq) {
+		enc->avc.amr.cmr_out_seq--;
+		if (enc->callback.evs.cmr_out <= 8)
+			cmr = enc->callback.evs.cmr_out;
+	}
+
+	amr[0] = cmr << 4;
+	memcpy(amr + 1, pkt->data, pkt->size);
+
+	int len = codec_amr_wb_to_evs_io(&STR_LEN((char *) amr, pkt->size + 1), output->s, output->len,
+			true, enc->format_options.evs.hf_only);
+	if (len <= 0) {
+		ilog(LOG_WARN | LOG_FLAG_LIMIT, "Failed to pack AMR-WB frame as EVS AMR-WB IO");
+		return -1;
+	}
+
+	output->len = len;
+	*pts = pkt->pts;
+	*duration = enc->actual_format.clockrate * 20LL / 1000;
+	return 0;
+}
+
+static packetizer_t packetizer_evs_io = {
+	.fn = packetizer_evs_io_fn,
+};
+
+static const codec_type_t codec_type_evs_io = {
+	.decoder_init = avc_decoder_init,
+	.decoder_input = evs_io_decoder_input,
+	.decoder_close = avc_decoder_close,
+	.encoder_init = evs_io_encoder_init,
+	.encoder_input = avc_encoder_input,
+	.encoder_got_packet = evs_io_encoder_got_packet,
+	.encoder_close = avc_encoder_close,
+};
+
+static const dtx_method_t dtx_method_evs_io = {
+	.method_id = DTX_NATIVE,
+	.do_dtx = evs_io_dtx,
+};
+
+// Called when no EVS codec library is loaded. If libavcodec has an AMR-WB
+// encoder and decoder, EVS becomes a supported codec that is restricted to the
+// AMR-WB IO mode. Otherwise EVS stays unsupported (passthrough only).
+static void evs_io_def_init(struct codec_def_s *def) {
+	const AVCodec *encoder = avcodec_find_encoder_by_name("libvo_amrwbenc");
+	const AVCodec *decoder = avcodec_find_decoder_by_name("libopencore_amrwb");
+	if (!encoder)
+		encoder = avcodec_find_encoder(AV_CODEC_ID_AMR_WB);
+	if (!decoder)
+		decoder = avcodec_find_decoder(AV_CODEC_ID_AMR_WB);
+	if (!encoder || !decoder)
+		return;
+
+	def->encoder = encoder;
+	def->decoder = decoder;
+	def->codec_type = &codec_type_evs_io;
+	def->packetizer = &packetizer_evs_io;
+	def->select_encoder_format = NULL;
+	def->default_clockrate_fact = (struct fraction) {1,1};
+	def->default_bitrate = 12650;
+	def->minimum_ptime = 20;
+	def->bits_per_sample = 2; // max is 23850 / 16000, rounded up
+	def->default_fmtp = "evs-mode-switch=1";
+	def->dtx_methods[DTX_NATIVE] = &dtx_method_evs_io;
+	def->evs_io = 1;
+	def->support_decoding = 1;
+	def->support_encoding = 1;
+
+	ilog(LOG_DEBUG, "EVS codec library not loaded: EVS is supported in AMR-WB IO mode only");
+}
 
 
 static const codec_type_t codec_type_evs = {

@@ -1934,11 +1934,12 @@ static void init_everything(charp_ht templates) {
 	// G.722 from a PCM-only peer). That pairing is then refused at the DSP gate
 	// and silently degrades to passthrough, collapsing the offerer's answer to
 	// the far side's codecs. With DSP transcoding off, drop the .so path so EVS
-	// is handled by AMR-WB-IO re-framing and passthrough only (both DSP-free).
+	// is handled by AMR-WB-IO re-framing, AMR-WB-IO transcoding with the AMR-WB
+	// codecs and passthrough only (all DSP-free).
 	if (!rtpe_config.evs_allow_dsp_transcode && rtpe_common_config_ptr->evs_lib_path) {
 		ilog(LOG_INFO, "Ignoring evs-lib-path: EVS DSP transcoding is disabled "
-				"(--evs-allow-dsp-transcode off); EVS handled by AMR-WB-IO "
-				"re-framing and passthrough only");
+				"(--evs-allow-dsp-transcode off); EVS handled in AMR-WB IO "
+				"mode and by passthrough only");
 		rtpe_common_config_ptr->evs_lib_path = NULL;
 	}
 #endif

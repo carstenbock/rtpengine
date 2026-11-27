@@ -157,6 +157,9 @@ struct encoder_callback_s {
 	struct {
 		int64_t cmr_in_ts;
 		unsigned int cmr_in;
+
+		int64_t cmr_out_ts;
+		unsigned int cmr_out;
 	} evs;
 };
 union codec_options_u {
@@ -249,6 +252,7 @@ struct codec_def_s {
 	             dtmf:1, // special case
 		     fixed_sizes:1, // hint for `block-short` feature
 		     evs:1,
+		     evs_io:1, // EVS without the codec library: AMR-WB IO mode only
 		     amr:1;
 
 	const codec_type_t *codec_type;
@@ -294,6 +298,7 @@ enum codec_event {
 	CE_AMR_CMR_RECV,
 	CE_AMR_SEND_CMR,
 	CE_EVS_CMR_RECV,
+	CE_EVS_SEND_CMR,
 };
 
 struct dtx_method_s {

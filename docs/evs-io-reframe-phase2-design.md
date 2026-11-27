@@ -1,6 +1,11 @@
 # Phase 2 — Design Note: Licensing-Safe EVS Bridging
 
-**Status:** Design only. No code written. Builds on
+**Status:** Implemented. Mode 1b was built differently from §2.2 and §5: EVS
+is marked as a supported codec (restricted to the AMR-WB IO mode) when no codec
+library is loaded and libavcodec has the AMR-WB codecs, so that EVS can also be
+chosen as a transcoding target, and §6 is done in `evs_format_answer()`. See
+"EVS without the codec library" in `docs/transcoding.md`. The original design
+text below is unchanged. Builds on
 `docs/evs-io-reframe-phase1-findings.md` (read that first; all `file:line`
 citations there remain valid).
 

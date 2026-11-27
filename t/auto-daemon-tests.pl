@@ -13003,6 +13003,10 @@ a=ptime:20
 a=maxptime:240
 SDP
 
+# Without the EVS codec library EVS is skipped, unless libavcodec has the AMR-WB
+# codecs: then EVS is answered in the AMR-WB IO mode.
+if (`\$RTPE_BIN --config-file=none --codecs 2>/dev/null` !~ /EVS: supported in AMR-WB IO mode only/) {
+
 answer('DTMF PT reduction',
 	{ }, <<SDP);
 v=0
@@ -13032,6 +13036,41 @@ a=sendrecv
 a=rtcp:PORT
 a=ptime:20
 SDP
+
+}
+else {
+
+answer('DTMF PT reduction',
+	{ }, <<SDP);
+v=0
+o=- 1545997027 1 IN IP4 172.17.0.2
+s=tester
+c=IN IP4 172.17.0.2
+t=0 0
+m=audio 33548 RTP/AVP 8 100
+a=direction:both
+a=rtpmap:8 PCMA/8000
+a=rtpmap:100 telephone-event/8000
+a=fmtp:100 0-15
+a=sendrecv
+----------------------------------
+v=0
+o=- 1545997027 1 IN IP4 172.17.0.2
+s=tester
+t=0 0
+m=audio PORT RTP/AVP 109 105
+c=IN IP4 203.0.113.1
+a=rtpmap:109 EVS/16000
+a=fmtp:109 cmr=1; evs-mode-switch=1; br=5.9-24.4; bw=nb-swb
+a=rtpmap:105 telephone-event/16000
+a=fmtp:105 0-15
+a=direction:both
+a=sendrecv
+a=rtcp:PORT
+a=ptime:20
+SDP
+
+}
 
 
 

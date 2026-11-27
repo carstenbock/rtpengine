@@ -1898,8 +1898,12 @@ transcode:
 		// (--evs-allow-dsp-transcode) AND the .so is actually loaded. Otherwise
 		// forward the stream untouched (native EVS passthrough); never silently
 		// invoke the EVS DSP.
-		if ((pt->codec_def && pt->codec_def->evs)
-				|| (sink_pt->codec_def && sink_pt->codec_def->evs))
+		// Without the .so EVS is restricted to the AMR-WB IO mode, which the
+		// AMR-WB codecs handle: no EVS DSP is involved and the gate does not
+		// apply.
+		if ((pt->codec_def && pt->codec_def->evs && !pt->codec_def->evs_io)
+				|| (sink_pt->codec_def && sink_pt->codec_def->evs
+					&& !sink_pt->codec_def->evs_io))
 		{
 			bool dsp_ok = rtpe_config.evs_allow_dsp_transcode
 				&& codec_supported(pt)
@@ -3426,6 +3430,11 @@ static int codec_decoder_event(enum codec_event event, void *ptr, void *data) {
 			// ignore locking and races for this
 			media->encoder_callback.evs.cmr_in = GPOINTER_TO_UINT(ptr);
 			media->encoder_callback.evs.cmr_in_ts = rtpe_now;
+			break;
+		case CE_EVS_SEND_CMR:
+			// ignore locking and races for this
+			media->encoder_callback.evs.cmr_out = GPOINTER_TO_UINT(ptr);
+			media->encoder_callback.evs.cmr_out_ts = rtpe_now;
 			break;
 		default:
 			break;

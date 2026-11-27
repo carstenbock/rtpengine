@@ -200,3 +200,25 @@ appropriate for the chosen implementation. Run the build using `make`
 (suggested build flags are `RELEASE=1 make`) and it should produce a file
 `lib3gpp-evs.so`. Point *rtpengine* to this file using the `evs-lib-path=`
 option to enable support for EVS.
+
+### EVS without the codec library (AMR-WB IO mode only)
+
+If no EVS codec library is loaded (no `evs-lib-path`, or `evs-allow-dsp-transcode`
+is off) and libavcodec provides an AMR-WB encoder and decoder, EVS is still a
+supported codec, restricted to the EVS AMR-WB IO mode. `rtpengine --codecs`
+reports this as `EVS: supported in AMR-WB IO mode only`. In this mode:
+
+* EVS AMR-WB IO frames are decoded and encoded with the AMR-WB codecs. The EVS
+  codec itself is not used.
+* An EVS payload type that *rtpengine* adds to an offer (e.g. `transcode-EVS`)
+  carries `evs-mode-switch=1` by default.
+* If EVS is offered in primary mode only and *rtpengine* transcodes it, the
+  answer selects EVS and adds `evs-mode-switch=1` (3GPP TS 26.445 A.3.3.1); the
+  offered `br` and `bw` ranges are repeated.
+* EVS primary mode frames are dropped, and a CMR for AMR-WB IO 12.65 kbit/s is
+  sent to the peer. A received CMR for a primary mode is ignored.
+* The default bitrate is 12650.
+* EVS that is not transcoded passes through with its *fmtp* string unchanged.
+
+Without AMR-WB codecs in libavcodec, EVS stays unsupported and is passed through
+or stripped.
