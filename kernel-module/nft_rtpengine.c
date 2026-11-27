@@ -5505,7 +5505,13 @@ static int send_proxy_packet4(struct sk_buff *skb, const struct re_address *src,
 
 	datalen = skb->len;
 
-	if (skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
+	// volte.io: the original skb, which rtpengine46() hands over with an extra
+	// reference instead of a copy, must not be sent: the netfilter hook still
+	// holds its own reference until it returns NF_DROP, and a device that has
+	// to grow the head room (ipgre_xmit() -> skb_cow_head()) runs into
+	// BUG_ON(skb_shared()) in pskb_expand_head(). A clone (packet capture)
+	// shares the data our headers are written into. Copy in both cases.
+	if (skb_shared(skb) || skb_cloned(skb) || skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
 		struct sk_buff *skb2 = skb_copy_expand(skb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
 		if (!skb2)
 			goto drop;
@@ -5609,7 +5615,13 @@ static int send_proxy_packet6(struct sk_buff *skb, const struct re_address *src,
 
 	datalen = skb->len;
 
-	if (skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
+	// volte.io: the original skb, which rtpengine46() hands over with an extra
+	// reference instead of a copy, must not be sent: the netfilter hook still
+	// holds its own reference until it returns NF_DROP, and a device that has
+	// to grow the head room (ipgre_xmit() -> skb_cow_head()) runs into
+	// BUG_ON(skb_shared()) in pskb_expand_head(). A clone (packet capture)
+	// shares the data our headers are written into. Copy in both cases.
+	if (skb_shared(skb) || skb_cloned(skb) || skb_headroom(skb) < sizeof(*uh) + sizeof(*ih)) {
 		struct sk_buff *skb2 = skb_copy_expand(skb, MAX_HEADER, MAX_SKB_TAIL_ROOM, GFP_ATOMIC);
 		if (!skb2)
 			goto drop;
