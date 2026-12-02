@@ -68,6 +68,7 @@ static void cli_incoming_set_maxbw(str *instr, struct cli_writer *cw, const cli_
 static void cli_incoming_set_timeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_set_silenttimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_set_offertimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
+static void cli_incoming_set_onewaytimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_set_finaltimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_set_loglevel(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_set_redisallowederrors(str *instr, struct cli_writer *cw, const cli_handler_t *);
@@ -95,6 +96,7 @@ static void cli_incoming_list_sessions(str *instr, struct cli_writer *cw, const 
 static void cli_incoming_list_timeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_list_silenttimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_list_offertimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
+static void cli_incoming_list_onewaytimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_list_finaltimeout(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_list_loglevel(str *instr, struct cli_writer *cw, const cli_handler_t *);
 static void cli_incoming_list_loglevels(str *instr, struct cli_writer *cw, const cli_handler_t *);
@@ -159,6 +161,7 @@ HANDLER_START(cli_set_handlers)
 	HANDLER_CMD("timeout",			cli_incoming_set_timeout,		"<uint>",				"set the --timeout parameter")
 	HANDLER_CMD("silenttimeout",		cli_incoming_set_silenttimeout,		"<uint>",				"set the --silent-timeout parameter")
 	HANDLER_CMD("offertimeout",		cli_incoming_set_offertimeout,		"<uint>",				"set the --offer-timeout parameter")
+	HANDLER_CMD("onewaytimeout",		cli_incoming_set_onewaytimeout,		"<uint>",				"set the --one-way-timeout parameter")
 	HANDLER_CMD("finaltimeout",		cli_incoming_set_finaltimeout,		"<uint>",				"set the --final-timeout parameter")
 	HANDLER_CMD("loglevel",			cli_incoming_set_loglevel,		"<uint> | <sys> <uint>",		"set one or all log levels to new value (1-7)")
 	HANDLER_CMD("redisallowederrors",	cli_incoming_set_redisallowederrors,	"<int>",				"set the --redis-allowed-errors parameter")
@@ -183,6 +186,7 @@ HANDLER_START(cli_list_handlers)
 	HANDLER_CMD("timeout",			cli_incoming_list_timeout,		NULL,					"print timeout parameter")
 	HANDLER_CMD("silenttimeout",		cli_incoming_list_silenttimeout,	NULL,					"print silent-timeout parameter")
 	HANDLER_CMD("offertimeout",		cli_incoming_list_offertimeout,		NULL,					"print offer-timeout parameter")
+	HANDLER_CMD("onewaytimeout",		cli_incoming_list_onewaytimeout,	NULL,					"print one-way-timeout parameter")
 	HANDLER_CMD("finaltimeout",		cli_incoming_list_finaltimeout,		NULL,					"print final-timeout parameter")
 	HANDLER_CMD("loglevels",		cli_incoming_list_loglevels,		NULL,					"list available log levels")
 	HANDLER_CMD("loglevel",			cli_incoming_list_loglevel,		"[<system>]",				"print all current log levels, or one log level")
@@ -661,6 +665,9 @@ static void cli_incoming_list_finaltimeout(str *instr, struct cli_writer *cw, co
 static void cli_incoming_list_offertimeout(str *instr, struct cli_writer *cw, const cli_handler_t *handler) {
 	cw->cw_printf(cw, "OFFER_TIMEOUT=%" PRId64 "\n", rtpe_config.offer_timeout_us / 1000000L);
 }
+static void cli_incoming_list_onewaytimeout(str *instr, struct cli_writer *cw, const cli_handler_t *handler) {
+	cw->cw_printf(cw, "ONE_WAY_TIMEOUT=%" PRId64 "\n", rtpe_config.one_way_timeout_us / 1000000L);
+}
 
 static void cli_incoming_list_callid(str *instr, struct cli_writer *cw) {
 	call_t *c = 0;
@@ -1046,6 +1053,9 @@ static void cli_incoming_set_finaltimeout(str *instr, struct cli_writer *cw, con
 }
 static void cli_incoming_set_offertimeout(str *instr, struct cli_writer *cw, const cli_handler_t *handler) {
 	cli_incoming_set_gentimeout_us(instr, cw, &rtpe_config.offer_timeout_us);
+}
+static void cli_incoming_set_onewaytimeout(str *instr, struct cli_writer *cw, const cli_handler_t *handler) {
+	cli_incoming_set_gentimeout_us(instr, cw, &rtpe_config.one_way_timeout_us);
 }
 
 static void cli_generic_handler(str *instr, struct cli_writer *cw, const cli_handler_t *handler) {

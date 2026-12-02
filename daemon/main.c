@@ -777,6 +777,7 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 	int timeout = 0;
 	int final_timeout = 0;
 	int offer_timeout = 0;
+	int one_way_timeout = 0;
 	int delete_delay = 30;
 	int media_files_expire = 0;
 	int db_media_expire = 0;
@@ -822,6 +823,8 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 		{ "silent-timeout",'s',0,G_OPTION_ARG_INT,	&silent_timeout,	"RTP timeout for muted",	"SECS"		},
 		{ "final-timeout",'a',0,G_OPTION_ARG_INT,	&final_timeout,		"Call timeout",			"SECS"		},
 		{ "offer-timeout",0,0,	G_OPTION_ARG_INT,	&offer_timeout,		"Timeout for incomplete one-sided calls",	"SECS"		},
+		{ "one-way-timeout",0,0,G_OPTION_ARG_INT,	&one_way_timeout,	"Report a call when one audio stream has been silent this long",	"SECS"		},
+		{ "one-way-url",0,0,	G_OPTION_ARG_STRING,	&rtpe_config.one_way_url,"HTTP URL that receives one-way timeout reports",	"STRING"	},
 		{ "port-min",	'm', 0, G_OPTION_ARG_INT,	&rtpe_config.port_min,	"Lowest port to use for RTP",	"INT"		},
 		{ "port-max",	'M', 0, G_OPTION_ARG_INT,	&rtpe_config.port_max,	"Highest port to use for RTP",	"INT"		},
 		{ "redis",	'r', 0, G_OPTION_ARG_STRING,	&redisps,	"Connect to Redis database",	"[PW@]IP:PORT/INT"	},
@@ -1270,6 +1273,10 @@ static void options(int *argc, char ***argv, charp_ht templates) {
 	rtpe_config.offer_timeout_us = offer_timeout * 1000000LL;
 	if (rtpe_config.offer_timeout_us <= 0)
 		rtpe_config.offer_timeout_us = 3600 * 1000000LL;
+
+	rtpe_config.one_way_timeout_us = one_way_timeout * 1000000LL;
+	if (rtpe_config.one_way_timeout_us <= 0)
+		rtpe_config.one_way_timeout_us = 0;
 
 	rtpe_config.final_timeout_us = final_timeout * 1000000LL;
 	if (rtpe_config.final_timeout_us <= 0)

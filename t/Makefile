@@ -113,6 +113,7 @@ include ../lib/common.Makefile
 	daemon-tests-transform \
 	daemon-tests-http \
 	daemon-tests-heuristic \
+	daemon-tests-one-way \
 	daemon-tests-asymmetric \
 	daemon-tests-dtx-no-shift \
 	daemon-tests-rtcp \
@@ -221,6 +222,7 @@ daemon-tests: \
 	daemon-tests-codec-prefs \
 	daemon-tests-http \
 	daemon-tests-heuristic \
+	daemon-tests-one-way \
 	daemon-tests-asymmetric \
 	daemon-tests-rtcp \
 	daemon-tests-redis-subscribe \
@@ -290,6 +292,9 @@ daemon-tests-roc-pl:	daemon-test-deps
 
 daemon-tests-heuristic:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-heuristic.pl
+
+daemon-tests-one-way:	daemon-test-deps
+	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-one-way.pl
 
 daemon-tests-asymmetric:	daemon-test-deps
 	./auto-test-helper "$@" perl -I../perl auto-daemon-tests-asymmetric.pl

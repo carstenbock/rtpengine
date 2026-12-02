@@ -831,6 +831,7 @@ struct call {
 
 	int			redis_hosted_db;
 	atomic64		last_redis_update_us;
+	atomic64		last_one_way_us;	// volte.io: last one-way timeout report
 
 	struct recording 	*recording;
 	str			metadata;

@@ -109,6 +109,7 @@ enum endpoint_learning {
 	X(timeout_us) \
 	X(final_timeout_us) \
 	X(offer_timeout_us) \
+	X(one_way_timeout_us) \
 	X(delete_delay_us) \
 	X(media_files_expire_us) \
 	X(db_cache_expire_us) \
@@ -156,6 +157,7 @@ enum endpoint_learning {
 
 #define RTPE_CONFIG_CHARP_PARAMS \
 	X(b2b_url) \
+	X(one_way_url) \
 	X(redis_auth) \
 	X(redis_write_auth) \
 	X(redis_subscribe_auth) \

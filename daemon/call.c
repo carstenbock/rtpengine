@@ -45,6 +45,7 @@ struct iterator_helper {
 	uint64_t		count;
 	GSList			*del_timeout;
 	GSList			*del_scheduled;
+	GSList			*one_way;	// volte.io: JSON reports (char *) of one-way timeouts
 	uint64_t		transcoded_media;
 	uint64_t		user_streams;
 	uint64_t		kernel_streams;
@@ -118,9 +119,30 @@ void call_make_own_foreign(call_t *c, bool foreign) {
 
 
 
+// volte.io: the report of a one-way timeout, see --one-way-timeout
+static char *one_way_report(call_t *c, struct call_monologue *ml, int64_t silent_us) {
+	g_autofree char *call_id = g_strndup(c->callid.s, c->callid.len);
+	g_autofree char *tag = g_strndup(ml->tag.s ?: "", ml->tag.len);
+	JsonBuilder *builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "event");
+	json_builder_add_string_value(builder, "one-way-timeout");
+	json_builder_set_member_name(builder, "call-id");
+	json_builder_add_string_value(builder, call_id);
+	json_builder_set_member_name(builder, "silent-tag");
+	json_builder_add_string_value(builder, tag);
+	json_builder_set_member_name(builder, "silent-seconds");
+	json_builder_add_int_value(builder, silent_us / 1000000LL);
+	json_builder_end_object(builder);
+	return glib_json_print(builder); // frees the builder
+}
+
 /* called with hashlock held */
 static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 	int64_t check;
+	int64_t one_way_check = atomic_get_na(&rtpe_config.one_way_timeout_us);
+	struct call_monologue *one_way_ml = NULL;
+	int64_t one_way_silent = 0;
 	bool recv_good = false;
 	bool silent_good = false;
 	bool do_update = false;
@@ -216,6 +238,21 @@ static void call_timer_iterator(call_t *c, struct iterator_helper *hlp) {
 		if (active_media)
 			CALL_CLEAR(sfd->call, FOREIGN_MEDIA);
 
+		// volte.io: one-way timeout. An audio stream that had its answer and
+		// is not on hold should receive media. It counts as silent when
+		// nothing arrived since the last signalling for --one-way-timeout.
+		// Video is left out: a handset may stop its camera without signalling.
+		if (one_way_check && !one_way_ml && css != CSS_ICE
+				&& PS_ISSET(ps, RTP) && PS_ISSET(ps, FILLED)
+				&& MEDIA_ISSET(ps->media, RECV) && ps->media->type_id == MT_AUDIO)
+		{
+			int64_t since = MAX(last_packet, c->last_signal_us);
+			if (rtpe_now - since >= one_way_check) {
+				one_way_ml = ps->media->monologue;
+				one_way_silent = rtpe_now - since;
+			}
+		}
+
 no_sfd:
 		if (recv_good)
 			continue;
@@ -268,6 +305,20 @@ no_sfd:
 		}
 	}
 
+	// volte.io: one side is silent while the call as a whole still has media.
+	// The call stays: the SIP proxy knows whether it is answered and decides
+	// (a ringing callee sends nothing either). Reported once per interval for
+	// as long as it lasts. A call silent on every stream runs into the
+	// ordinary timeout below.
+	if (one_way_ml && recv_good
+			&& rtpe_now - (int64_t) atomic64_get_na(&c->last_one_way_us) >= one_way_check)
+	{
+		atomic64_set_na(&c->last_one_way_us, rtpe_now);
+		ilog(LOG_INFO, "One-way timeout: no audio from tag '" STR_FORMAT_M "' for %" PRId64 " s",
+				STR_FMT_M(&one_way_ml->tag), (int64_t) (one_way_silent / 1000000LL));
+		hlp->one_way = g_slist_prepend(hlp->one_way, one_way_report(c, one_way_ml, one_way_silent));
+	}
+
 	if (recv_good) {
 		if (IS_FOREIGN_CALL(c))
 			goto out;
@@ -309,6 +360,60 @@ out:
 static size_t cb_curl_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
 	g_string_append_len(userdata, ptr, size * nmemb);
 	return size * nmemb;
+}
+
+// volte.io: posts the one-way timeout reports to --one-way-url, one request
+// each. Runs in its own thread; a report that cannot be delivered is dropped,
+// the next interval produces a new one.
+static void one_way_post(GQueue *reports) {
+	char *body;
+	while ((body = g_queue_pop_head(reports))) {
+		g_autoptr(GString) response = g_string_new("");
+		int ret = CURLE_FAILED_INIT;
+		CURL *curl = curl_easy_init();
+		if (!curl)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_URL, rtpe_config.one_way_url)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_POST, 1L)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, cb_curl_write)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_WRITEDATA, response)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_HTTPHEADER, &(struct curl_slist)
+						{.data = "Content-Type: application/json"})) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L)) != CURLE_OK)
+			goto fault;
+		if ((ret = curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body)) != CURLE_OK)
+			goto fault;
+		ret = curl_easy_perform(curl);
+fault:
+		if (curl)
+			curl_easy_cleanup(curl);
+		if (ret != CURLE_OK)
+			ilog(LOG_WARNING, "One-way timeout report not delivered: %s", curl_easy_strerror(ret));
+		g_free(body);
+	}
+	g_queue_free(reports);
+}
+
+static void one_way_notify(GSList *list) {
+	if (!list)
+		return;
+	if (!rtpe_config.one_way_url) {
+		g_slist_free_full(list, g_free);
+		return;
+	}
+	GQueue *reports = g_queue_new();
+	for (GSList *l = list; l; l = l->next)
+		g_queue_push_tail(reports, l->data);
+	g_slist_free(list);
+	thread_create_detach_prio(one_way_post, reports, rtpe_config.idle_scheduling,
+			rtpe_config.idle_priority, "one-way");
 }
 
 void xmlrpc_kill_calls(struct xmlrpc_helper *xh) {
@@ -579,6 +684,7 @@ enum thread_looper_action call_timer(void) {
 
 	kill_calls_timer(hlp.del_scheduled, NULL);
 	kill_calls_timer(hlp.del_timeout, rtpe_config.b2b_url);
+	one_way_notify(hlp.one_way);
 
 	/* add thread scope (local) sockets to the global list, in order to release them later */
 	append_thread_lpr_to_glob_lpr();

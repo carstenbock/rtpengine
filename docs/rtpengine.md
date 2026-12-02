@@ -297,6 +297,34 @@ at the command line. See the __\-\-config-file__ option below for details.
     but no __answer__.
     Defaults to 3600 (one hour).
 
+- __\-\-one-way-timeout=__*SECS*
+
+    (volte.io) Reports a call in which one side has gone silent while the
+    other still sends, for example because a mobile left coverage without a
+    BYE. The ordinary __\-\-timeout__ never fires for such a call, because it
+    needs every stream to be silent.
+
+    A stream counts as silent when it is an audio RTP stream that had its
+    __answer__, is not on hold (its media receives), and got no packet since
+    the last signalling for this many seconds. Video is left out, as a
+    handset may stop its camera without signalling. The call is neither
+    deleted nor changed: a report is posted to __\-\-one-way-url__ and
+    logged, and repeated once per interval while the silence lasts. The
+    receiver decides, because only the SIP side knows whether the call is
+    answered (a ringing callee sends no media either).
+
+    Disabled (0) by default. Can be changed at run time with
+    `rtpengine-ctl set onewaytimeout`.
+
+- __\-\-one-way-url=__*URL*
+
+    (volte.io) HTTP URL that receives the reports of __\-\-one-way-timeout__
+    as a `POST` with a JSON body:
+    `{"event":"one-way-timeout","call-id":"...","silent-tag":"...","silent-seconds":30}`.
+    `silent-tag` is the tag of the side that sends nothing. A report that
+    cannot be delivered within 5 seconds is dropped. Without a URL the
+    time-out is only logged.
+
 - __-p__, __\-\-pidfile=__*FILE*
 
     Specifies a path and file name to write the daemon's PID number to.
